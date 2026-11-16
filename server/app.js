@@ -35,6 +35,7 @@ import { getSettings } from "./settings.js";
 import { dashboardData, allPeriods, customPeriod, memo } from "./dashboard.js";
 import { detectPending, modelReport } from "./models.js";
 import { sendSurvey, getSurvey, answerSurvey, surveyMetrics, QUESTIONS } from "./surveys.js";
+import { parseRanges, scorecardTotals } from "./pim.js";
 import {
   ringcentralConfigured,
   getMedia,
@@ -170,6 +171,27 @@ export function createApp() {
       res.json({ ok: true, ...r });
     } catch (e) {
       res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // ── the PIM's EOS ScoreCard ───────────────────────────────────
+  // The PIM (our product app) asks for a week's customer-care totals here, for
+  // its Operations scorecard: tickets closed, average resolution, satisfaction.
+  // Totals only (server/pim.js). It has no session, so the route sits above the
+  // auth gate with a key of its own — PIM_API_KEY, sent as a Bearer token — and
+  // FAILS CLOSED: with no key set, nobody can call it.
+  //   GET /api/pim/scorecard?ranges=<fromISO>_<toISO>,<fromISO>_<toISO>
+  app.get("/api/pim/scorecard", async (req, res) => {
+    const key = process.env.PIM_API_KEY;
+    // compared as fixed-length digests, so the time taken says nothing about the key
+    const digest = (s) => crypto.createHash("sha256").update(String(s || "")).digest();
+    if (!key || !crypto.timingSafeEqual(digest(req.headers.authorization), digest(`Bearer ${key}`))) {
+      return res.status(401).json({ error: "unauthorized" });
+    }
+    try {
+      res.json({ ok: true, ranges: await scorecardTotals(parseRanges(req.query.ranges)) });
+    } catch (e) {
+      res.status(e.status || 502).json({ ok: false, error: e.message });
     }
   });
 
