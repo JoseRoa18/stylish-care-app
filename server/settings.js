@@ -7,11 +7,12 @@ import { supabase } from "./supabase.js";
 
 export const DEFAULT_SIGNATURE = `<p>Regards,<br><strong>Stylish Customer Care</strong><br>Stylish International Inc.<br><a href="https://www.stylishkb.com">www.stylishkb.com</a> | 1-855-789-5352</p>`;
 
-// Goals the dashboard draws as a line and colours against. Kept as settings
-// rather than constants so the team can move them without a deploy.
+// Goals the dashboard draws as a line and colours against, in working hours
+// (shared/business-hours.js: an 8-hour day). Kept as settings rather than
+// constants so the team can move them without a deploy.
 export const DEFAULT_TARGETS = {
-  resolutionHours: 48, // time from ticket created to closed
-  waitHours: 24,       // how long an open ticket may sit without a reply
+  resolutionHours: 16, // time from ticket created to closed: two working days
+  waitHours: 8,        // how long an open ticket may sit without a reply: one
 };
 
 const cleanTargets = (t) => {

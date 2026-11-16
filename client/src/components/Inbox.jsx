@@ -3,6 +3,7 @@ import FileViewer, { openViewer, fileKind, KIND_ICON, MailDropPeek } from "./Fil
 import { api } from "../api.js";
 import { sanitizeEmailHtml } from "../sanitize.js";
 import { translateHtmlSegments, translateMessage } from "../translateHtml.js";
+import { businessMs, BUSINESS_HOURS_LABEL } from "../../../shared/business-hours.js";
 
 // "view" values map to server-side filters. "all"/"active"/"closed" are
 // computed; everything else is matched as an exact Zoho status. Built dynamically
@@ -398,16 +399,19 @@ function ago(t) {
   return "just now";
 }
 
+// working time, so it stays in hours (a "day" would read as 24 of them)
 function fmtDuration(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(s / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
-  if (d > 0) return `${d}d ${h % 24}h`;
+  const m = Math.floor(s / 60), h = Math.floor(m / 60);
+  if (h >= 100) return `${h}h`;
   if (h > 0) return `${h}h ${m % 60}m`;
   if (m > 0) return `${m}m`;
   return `${s}s`;
 }
 
-// Live "waiting since the customer last wrote" timer, colour-coded by age.
+// Live "waiting since the customer last wrote" timer, colour-coded by age. It
+// counts working hours, as the dashboard does, so it stands still overnight
+// and over the weekend: green for half a working day, red after a whole one.
 function WaitTimer({ since, status }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -415,11 +419,11 @@ function WaitTimer({ since, status }) {
     return () => clearInterval(id);
   }, []);
   if (!since || /closed/i.test(status || "")) return null;
-  const ms = now - new Date(since).getTime();
+  const ms = businessMs(since, now) ?? 0;
   const hours = ms / 3600000;
-  const color = hours < 4 ? "#3b7a57" : hours < 24 ? "#c8912a" : "#c0392b";
+  const color = hours < 4 ? "#3b7a57" : hours < 8 ? "#c8912a" : "#c0392b";
   return (
-    <span className="wait" style={{ color, borderColor: color }} title={`Customer waiting since ${fmtTime(since)}`}>
+    <span className="wait" style={{ color, borderColor: color }} title={`Customer waiting since ${fmtTime(since)} · working hours, ${BUSINESS_HOURS_LABEL}`}>
       {fmtDuration(ms)}
     </span>
   );

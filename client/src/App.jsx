@@ -5,6 +5,7 @@ import Inbox from "./components/Inbox.jsx";
 import KnowledgeBase from "./components/KnowledgeBase.jsx";
 import Calls from "./components/Calls.jsx";
 import Login from "./components/Login.jsx";
+import { BUSINESS_HOURS_LABEL } from "../../shared/business-hours.js";
 
 const TABS = [
   { id: "dashboard", label: "Dashboard" },
@@ -183,8 +184,8 @@ export default function App() {
 // waiting on a deploy).
 function SettingsModal({ initial, initialTargets, initialSurveys, onClose, onSave }) {
   const [val, setVal] = useState(initial || "");
-  const [res, setRes] = useState(initialTargets?.resolutionHours ?? 48);
-  const [wait, setWait] = useState(initialTargets?.waitHours ?? 24);
+  const [res, setRes] = useState(initialTargets?.resolutionHours ?? 16);
+  const [wait, setWait] = useState(initialTargets?.waitHours ?? 8);
   const [surveys, setSurveys] = useState(!!initialSurveys);
   const numField = {
     width: 80, padding: "7px 10px", border: "1px solid var(--line)", borderRadius: 8,
@@ -195,18 +196,19 @@ function SettingsModal({ initial, initialTargets, initialSurveys, onClose, onSav
       <div className="card" onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 620, padding: 22, cursor: "default", maxHeight: "80vh", overflowY: "auto" }}>
         <h3 style={{ margin: "0 0 4px" }}>Targets</h3>
         <p style={{ fontSize: 13, color: "var(--ink-faint)", margin: "0 0 12px" }}>
-          The goals the dashboard colours against and draws as a line on the weekly chart.
+          The goals the dashboard colours against and draws as a line on the weekly chart. Both count
+          working hours ({BUSINESS_HOURS_LABEL}), so a working day is 8.
         </p>
         <div style={{ display: "flex", gap: 22, flexWrap: "wrap", marginBottom: 22 }}>
           <label style={{ fontSize: 13 }}>
             <div style={{ marginBottom: 5, color: "var(--ink-soft)" }}>Resolution time</div>
             <input type="number" min="1" max="2000" value={res} onChange={(e) => setRes(e.target.value)} style={numField} />
-            <span style={{ marginLeft: 6, color: "var(--ink-faint)" }}>hours</span>
+            <span style={{ marginLeft: 6, color: "var(--ink-faint)" }}>working hours</span>
           </label>
           <label style={{ fontSize: 13 }}>
             <div style={{ marginBottom: 5, color: "var(--ink-soft)" }}>Max wait on an open ticket</div>
             <input type="number" min="1" max="2000" value={wait} onChange={(e) => setWait(e.target.value)} style={numField} />
-            <span style={{ marginLeft: 6, color: "var(--ink-faint)" }}>hours</span>
+            <span style={{ marginLeft: 6, color: "var(--ink-faint)" }}>working hours</span>
           </label>
         </div>
 

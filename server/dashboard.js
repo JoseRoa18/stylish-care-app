@@ -12,6 +12,7 @@
 // so "18 tickets today" meant two real customers. Excluding them is the default.
 
 import { supabase } from "./supabase.js";
+import { businessMs } from "../shared/business-hours.js";
 
 export const PERIODS = {
   "7d": 7, "30d": 30, "90d": 90, "180d": 180, "365d": 365, all: 0,
@@ -175,16 +176,18 @@ function aggregate(rows, period, custom, includeNotifications) {
   const openRows = all.filter((r) => isOpenType(r.status));
   const onHoldRows = all.filter((r) => !isOpenType(r.status) && !isClosed(r.status));
   // waiting time is about customers: a back-in-stock alert left open for a
-  // week would otherwise set "oldest wait"
+  // week would otherwise set "oldest wait". Both it and resolution are counted
+  // in working hours (shared/business-hours.js), which is what the targets are
+  // set in: a night or a weekend is not time the team let pass.
   const waits = openRows
     .filter((r) => includeNotifications || r.category !== "notification")
-    .map((r) => (r.customer_response_time ? Date.now() - new Date(r.customer_response_time).getTime() : null))
-    .filter((ms) => ms != null && ms >= 0);
+    .map((r) => businessMs(r.customer_response_time, Date.now()))
+    .filter((ms) => ms != null);
 
   const resolved = window.filter((r) => isClosed(r.status) && r.closed_time && r.created_time);
   const durations = resolved
-    .map((r) => new Date(r.closed_time) - new Date(r.created_time))
-    .filter((ms) => ms >= 0)
+    .map((r) => businessMs(r.created_time, r.closed_time))
+    .filter((ms) => ms != null)
     .sort((a, b) => a - b);
 
   const avg = (a) => (a.length ? Math.round(a.reduce((s, x) => s + x, 0) / a.length) : null);

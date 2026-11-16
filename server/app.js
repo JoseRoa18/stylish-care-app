@@ -55,6 +55,7 @@ import {
   setSessionCookie,
   clearSessionCookie,
 } from "./auth.js";
+import { businessMs } from "../shared/business-hours.js";
 
 // Monday (UTC) of the week containing `d`.
 function weekStartUTC(d) {
@@ -65,7 +66,8 @@ function weekStartUTC(d) {
   return dt;
 }
 
-// Average resolution time bucketed by the week a ticket was CLOSED, last N weeks.
+// Average resolution time (working hours) bucketed by the week a ticket was
+// CLOSED, last N weeks.
 function weeklyResolution(rows, weeks) {
   const now = Date.now();
   const buckets = [];
@@ -78,8 +80,8 @@ function weeklyResolution(rows, weeks) {
     if (!r.closed_time || !r.created_time) continue;
     const b = byKey.get(weekStartUTC(r.closed_time).toISOString().slice(0, 10));
     if (!b) continue;
-    const ms = new Date(r.closed_time) - new Date(r.created_time);
-    if (ms >= 0) { b.sum += ms; b.n += 1; }
+    const ms = businessMs(r.created_time, r.closed_time);
+    if (ms != null) { b.sum += ms; b.n += 1; }
   }
   return buckets.map((b) => ({
     label: b.start.toLocaleDateString(undefined, { month: "short", day: "numeric" }),
@@ -728,8 +730,8 @@ export function createApp() {
         const { data, error } = await q;
         if (error) throw new Error(error.message);
         for (const r of data || []) {
-          const ms = new Date(r.closed_time) - new Date(r.created_time);
-          if (ms >= 0) { sum += ms; n++; }
+          const ms = businessMs(r.created_time, r.closed_time);
+          if (ms != null) { sum += ms; n++; }
         }
         if (!data || data.length < 1000) break;
       }

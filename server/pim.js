@@ -7,13 +7,15 @@
 // this app shows:
 //   · a ticket counts once its status is a closed one ("Closed", "Closed
 //     Wayfair", "Closed Best Buy") and it is not an automated notification;
-//   · resolution is creation → closing, on the clock (nights and weekends
-//     included);
+//   · resolution is creation → closing, in working hours (Monday to Friday,
+//     9 to 5 Eastern — shared/business-hours.js; nights and weekends do not
+//     count, holidays do);
 //   · satisfaction is the share of the survey's answers rating 4 or 5 of 5.
 // The PIM names the days itself (its weeks run Sunday to Saturday, Eastern
 // time): each range is [from, to) in ISO instants.
 
 import { supabase } from "./supabase.js";
+import { businessMs } from "../shared/business-hours.js";
 
 const MAX_RANGES = 30;
 const HOUR = 3600000;
@@ -80,9 +82,9 @@ export async function scorecardTotals(ranges, db = supabase) {
   return ranges.map((r) => {
     const closed = tickets.filter((t) => t.category !== "notification" && inside(t.closed_time, r));
     const hours = closed
-      .filter((t) => t.created_time)
-      .map((t) => (new Date(t.closed_time) - new Date(t.created_time)) / HOUR)
-      .filter((h) => h >= 0);
+      .map((t) => businessMs(t.created_time, t.closed_time))
+      .filter((ms) => ms != null)
+      .map((ms) => ms / HOUR);
     const rated = answers.filter((a) => a.satisfaction != null && inside(a.answered_at, r));
     const satisfied = rated.filter((a) => a.satisfaction >= 4).length;
     return {

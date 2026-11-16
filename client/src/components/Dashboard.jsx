@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
+import { BUSINESS_HOURS_LABEL } from "../../../shared/business-hours.js";
 
 const STATUS_COLORS = {
   Open: "#3b7a57",
@@ -8,18 +9,22 @@ const STATUS_COLORS = {
   Closed: "#8a8378",
 };
 
+// Waits and resolutions are working time, so they stay in hours: a "day" here
+// would be read as 24 of them when the team's day is 8, and the targets they
+// sit next to are in hours too.
 function fmtDuration(ms) {
   if (ms == null) return "—";
-  const s = Math.floor(ms / 1000), m = Math.floor(s / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
-  if (d > 0) return `${d}d ${h % 24}h`;
+  const s = Math.floor(ms / 1000), m = Math.floor(s / 60), h = Math.floor(m / 60);
+  if (h >= 100) return `${h}h`;
   if (h > 0) return `${h}h ${m % 60}m`;
   if (m > 0) return `${m}m`;
   return `${s}s`;
 }
+// green for the first half of a working day, red once a whole one has gone by
 function waitColor(ms) {
   if (ms == null) return "var(--ink)";
   const h = ms / 3600000;
-  return h < 4 ? "#3b7a57" : h < 24 ? "#c8912a" : "#c0392b";
+  return h < 4 ? "#3b7a57" : h < 8 ? "#c8912a" : "#c0392b";
 }
 
 // One window for the whole page. 90 days is the default because a shorter one
@@ -173,7 +178,7 @@ export default function Dashboard({ onOpenInbox }) {
           label="Avg wait (open)"
           value={fmtDuration(data.avgWaitMs)}
           color={targetColor(data.avgWaitMs, data.targets?.waitHours) || waitColor(data.avgWaitMs)}
-          sub={`${data.includeNotifications ? "all open tickets" : "customer tickets · excl. automated"} · oldest ${fmtDuration(data.oldestWaitMs)}${data.targets?.waitHours ? ` · target ${data.targets.waitHours}h` : ""}`}
+          sub={`working hours · ${data.includeNotifications ? "all open tickets" : "customer tickets · excl. automated"} · oldest ${fmtDuration(data.oldestWaitMs)}${data.targets?.waitHours ? ` · target ${data.targets.waitHours}h` : ""}`}
         />
         <AvgResolutionCard
           defaultAvgMs={data.avgResolutionMs}
@@ -224,7 +229,7 @@ export default function Dashboard({ onOpenInbox }) {
       {/* ── weekly resolution ────────────────────────────── */}
       {data.resolutionByWeek?.length > 0 && (
         <div className="card" style={{ marginTop: 16 }}>
-          <div className="chart-title">Avg resolution · by week (last 8 weeks)</div>
+          <div className="chart-title">Avg resolution · by week (last 8 weeks) · working hours, {BUSINESS_HOURS_LABEL}</div>
           <WeeklyResolution data={data.resolutionByWeek} targetHours={data.targets?.resolutionHours} />
         </div>
       )}
@@ -383,7 +388,7 @@ function AvgResolutionCard({ defaultAvgMs, defaultCount, targetHours }) {
         {val.avgMs != null ? fmtDuration(val.avgMs) : "—"}
       </div>
       <div style={{ fontSize: 11, color: "var(--ink-faint)", marginTop: 4 }}>
-        {loading ? "calculating…" : `over ${val.count || 0} closed tickets`}
+        {loading ? "calculating…" : `working hours · over ${val.count || 0} closed tickets`}
         {targetHours ? ` · target ${targetHours}h` : ""}
       </div>
     </div>
@@ -547,15 +552,15 @@ function BarChart({ data, colors, onPick }) {
   );
 }
 
-// Weekly average resolution time — bars scaled to days, labelled with the value.
-// A dashed goal line sits at the target so a week that missed it reads at a
-// glance; bars over the target turn red.
+// Weekly average resolution time — bars scaled to working hours, labelled with
+// the value. A dashed goal line sits at the target so a week that missed it
+// reads at a glance; bars over the target turn red.
 function WeeklyResolution({ data, targetHours }) {
-  const days = (ms) => (ms == null ? null : ms / 86400000);
-  const target = targetHours ? targetHours / 24 : null;
+  const hours = (ms) => (ms == null ? null : ms / 3600000);
+  const target = targetHours || null;
   const PLOT = 84; // px of plot area the tallest bar fills
   // keep the goal line on-chart even when every week beat it comfortably
-  const max = Math.max(1, ...data.map((d) => days(d.avgMs) || 0), target || 0);
+  const max = Math.max(1, ...data.map((d) => hours(d.avgMs) || 0), target || 0);
   return (
     <>
       <div style={{ position: "relative", display: "flex", gap: 8, alignItems: "flex-end", height: 110, marginTop: 8 }}>
@@ -570,11 +575,11 @@ function WeeklyResolution({ data, targetHours }) {
           </div>
         )}
         {data.map((d, i) => {
-          const dv = days(d.avgMs);
+          const dv = hours(d.avgMs);
           const over = target != null && dv != null && dv > target;
           return (
             <div key={i} style={{ flex: 1, display: "flex", flexDirection: "column", justifyContent: "flex-end", alignItems: "center" }} title={d.count ? `${d.count} tickets closed` : "no tickets closed"}>
-              {dv != null && <span style={{ fontSize: 11, color: "var(--ink-soft)", marginBottom: 3 }}>{dv < 1 ? `${Math.round(dv * 24)}h` : `${dv.toFixed(1)}d`}</span>}
+              {dv != null && <span style={{ fontSize: 11, color: "var(--ink-soft)", marginBottom: 3 }}>{dv < 10 ? `${dv.toFixed(1)}h` : `${Math.round(dv)}h`}</span>}
               <div style={{ width: "60%", maxWidth: 44, background: dv == null ? "var(--line-soft)" : over ? "var(--red)" : "var(--green)", borderRadius: "4px 4px 0 0", height: `${dv == null ? 2 : Math.max((dv / max) * PLOT, 3)}px` }} />
             </div>
           );
