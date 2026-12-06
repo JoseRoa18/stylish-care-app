@@ -16,7 +16,9 @@
 //     one row per Odoo ticket id, claimed before anything is created, and its
 //     primary key is what makes the second arrival a no-op;
 //   · an empty field comes as `false`, and the team as a bare id, an
-//     [id, name] pair or an object, depending on how the action reads it.
+//     [id, name] pair or an object, depending on how the action reads it;
+//   · the partner's name and address BOTH come as an email header:
+//     "Wayfair Operations" <WayfairOps1@wayfair.com>.
 
 import { supabase } from "./supabase.js";
 import * as zoho from "./zoho.js";
@@ -48,17 +50,35 @@ function teamOf(v) {
   return v ? String(v) : "";
 }
 
+const ADDRESS = /[^\s<>"',;]+@[^\s<>"',;]+/;
+
+// One partner field → its two halves. With a <…> the name is what comes before
+// it, without its quotes, and the address what is inside; without one the
+// value is an address or a plain name, whichever it looks like. Something that
+// is not an address is never passed on as one, so a stray value in the email
+// field cannot cost the ticket.
+function mailbox(v) {
+  const s = str(v);
+  const m = s.match(/^([^<]*)<([^<>]*)>/);
+  const address = (m ? m[2] : s).match(ADDRESS)?.[0] || "";
+  const name = (m ? m[1] : address ? "" : s).replace(/\\?"/g, "").trim().replace(/^'(.*)'$/, "$1").trim();
+  return { name, address };
+}
+
 /** Odoo's JSON → what a ticket needs, or an error saying what is wrong with it. */
 export function parseOdooTicket(b) {
   const odooId = Number(b?._id);
   if (!Number.isSafeInteger(odooId) || odooId <= 0) throw bad("_id is required: the Odoo ticket id");
   if (b._model && b._model !== "helpdesk.ticket") throw bad(`not a helpdesk ticket: ${b._model}`);
+  const named = mailbox(b.partner_name);
+  const from = mailbox(b.partner_email);
+  const address = from.address || named.address;
   return {
     odooId,
     subject: (str(b.name) || `Odoo ticket #${str(b.ticket_ref) || odooId}`).slice(0, 255),
-    name: str(b.partner_name),
-    // Odoo may hand over `"Jane Doe" <jane@example.com>`
-    email: (str(b.partner_email).match(/[^\s<>"',;]+@[^\s<>"',;]+/)?.[0] || "").toLowerCase(),
+    // no name in either field: what the address has before its @
+    name: named.name || from.name || address.split("@")[0],
+    email: address.toLowerCase(),
     html: str(b.description),
     team: teamOf(b.team_id),
   };
