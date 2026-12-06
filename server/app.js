@@ -36,6 +36,7 @@ import { dashboardData, allPeriods, customPeriod, memo } from "./dashboard.js";
 import { detectPending, modelReport } from "./models.js";
 import { sendSurvey, getSurvey, answerSurvey, surveyMetrics, QUESTIONS } from "./surveys.js";
 import { parseRanges, scorecardTotals } from "./pim.js";
+import { receiveOdooTicket } from "./odoo.js";
 import {
   ringcentralConfigured,
   getMedia,
@@ -348,6 +349,28 @@ export function createApp() {
       }
     } catch (err) {
       res.status(200).json({ ok: false, error: err.message }); // 200 so Wix doesn't retry-spam
+    }
+  });
+
+  // ── Odoo Helpdesk → app (an Odoo automation's "Send webhook notification") ──
+  // PUBLIC, token-protected. Odoo's webhook action cannot send headers, so the
+  // token is in the URL; it is a key of its own (ODOO_WEBHOOK_TOKEN) and FAILS
+  // CLOSED: with none set, nobody can call it. The ticket is opened in Zoho, or
+  // joins the ticket its subject names (server/odoo.js).
+  //   POST /api/odoo/ticket?token=<ODOO_WEBHOOK_TOKEN>
+  app.post("/api/odoo/ticket", async (req, res) => {
+    const token = process.env.ODOO_WEBHOOK_TOKEN;
+    // compared as fixed-length digests, so the time taken says nothing about the token
+    const digest = (s) => crypto.createHash("sha256").update(String(s || "")).digest();
+    if (!token || !crypto.timingSafeEqual(digest(req.query.token), digest(token))) {
+      return res.status(401).json({ error: "unauthorized" });
+    }
+    try {
+      res.json({ ok: true, ...(await receiveOdooTicket(req.body)) });
+    } catch (e) {
+      // the Odoo id and the reason only — never the URL, which carries the token
+      console.error(`[odoo] ticket ${Number(req.body?._id) || "?"}: ${e.message}`);
+      res.status(e.status || 502).json({ ok: false, error: e.message });
     }
   });
 

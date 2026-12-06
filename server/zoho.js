@@ -382,7 +382,7 @@ function stripQuoted(text) {
 // styles, frames, event handlers and javascript: URLs; unwrap full-document
 // shells; remove cid: inline images (they can't load outside the mail client —
 // the real files show up in the Attachments strip instead).
-function sanitizeEmailHtml(html) {
+export function sanitizeEmailHtml(html) {
   let s = String(html || "");
   if (!s.trim()) return "";
   s = s
@@ -754,7 +754,7 @@ export async function mergeTickets(primaryId, secondaryIds) {
 // targets the email-templates collection.
 const TEMPLATES_PATH = process.env.ZOHO_TEMPLATES_PATH || "/emailTemplates";
 
-function htmlToText(html) {
+export function htmlToText(html) {
   return String(html || "")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<script[\s\S]*?<\/script>/gi, " ")

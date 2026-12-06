@@ -51,11 +51,14 @@ export function rowToTicket(r) {
   };
 }
 
-export async function upsertTickets(tickets) {
+// `extra` is columns Zoho knows nothing about, set on every row given (the
+// Odoo id of a ticket that came from there). A later sync leaves them alone:
+// it only writes the columns of toRow.
+export async function upsertTickets(tickets, extra) {
   if (!tickets.length) return 0;
   const byId = new Map();
   for (const t of tickets) byId.set(t.id, t);
-  const rows = [...byId.values()].map(toRow);
+  const rows = [...byId.values()].map((t) => ({ ...toRow(t), ...extra }));
   for (let i = 0; i < rows.length; i += 200) {
     const { error } = await supabase
       .from("tickets")
