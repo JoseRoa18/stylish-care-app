@@ -228,6 +228,14 @@ export async function maybeSync(minMs = 120000) {
   } catch {
     /* Best Buy unreachable (e.g. IP not allowlisted) — inbox still works */
   }
+  // tickets kept in Odoo: customers' answers, tickets its webhook missed, and
+  // what was closed or archived there (odoo-sync.js). Off until ODOO_DESK is on.
+  try {
+    const { odooIsDesk } = await import("./odoo-rpc.js");
+    if (odooIsDesk()) await (await import("./odoo-sync.js")).syncOdoo();
+  } catch {
+    /* Odoo unreachable — the list still shows what it has */
+  }
   if (Date.now() - _lastReconcile > 15 * 60000) {
     _lastReconcile = Date.now();
     try {
@@ -248,8 +256,6 @@ export async function touchTicket(ticketId, fields) {
     .update({ ...fields, modified_time: now, synced_at: now })
     .eq("id", ticketId);
 }
-
-export const touchStatus = (ticketId, status) => touchTicket(ticketId, { status });
 
 // Remove a ticket from the synced table. Used after marking spam / trashing in
 // Zoho: those tickets vanish from Zoho's normal lists, so the row would

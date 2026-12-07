@@ -16,6 +16,12 @@ export function odooConfigured() {
   return Boolean(ODOO_BASE && ODOO_DB && ODOO_LOGIN && ODOO_API_KEY);
 }
 
+// Whether a new ticket is kept in Odoo itself (ODOO_DESK=on) instead of being
+// opened in Zoho Desk. Asked each time, and off unless it is said.
+export function odooIsDesk() {
+  return odooConfigured() && /^(1|on|true|yes)$/i.test(String(process.env.ODOO_DESK || "").trim());
+}
+
 const STATUS = {
   "odoo.exceptions.MissingError": 404,
   "odoo.exceptions.AccessError": 403,

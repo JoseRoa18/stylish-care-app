@@ -16,7 +16,14 @@
 //     "Wayfair Operations" <WayfairOps1@wayfair.com>;
 //   · stages (New, In Progress, On Hold, Solved, Cancelled) are Odoo's. Care's
 //     statuses are its own and say more (Closed Wayfair, Escalated…), so only
-//     whether a ticket is closed is read back from the stage.
+//     whether a ticket is closed is read back from the stage;
+//   · a reply is an email Care writes on the ticket and has Odoo send at once
+//     (a mail.mail): it goes to exactly the people the agent chose, from the
+//     team's own address at Odoo. Odoo's usual way of answering (message_post)
+//     would also email every follower of the ticket, and Odoo makes a follower
+//     of each address an email was sent to — care@ among them, whose mail
+//     comes straight back into Odoo. Sending a mail directly needs a login
+//     that is a settings admin there, which Care's is.
 
 import { odoo, odooTime, refId, refName, ODOO_BASE } from "./odoo-rpc.js";
 import { sanitizeEmailHtml, htmlToText, stripQuoted } from "./zoho.js";
@@ -69,18 +76,28 @@ async function cached(key, load) {
   return value;
 }
 
-// Stage id → { name, closed }. A folded stage is how Odoo marks a ticket done.
+// Stage id → { name, closed, teams }, in Odoo's own order. A folded stage is
+// how Odoo marks a ticket done; `teams` are the teams that use the stage.
 const stages = () =>
   cached("stages", async () => {
-    const rows = await odoo("helpdesk.stage", "search_read", [[]], { fields: ["name", "fold", "sequence"], order: "sequence", context: { active_test: false } });
-    return new Map(rows.map((s) => [s.id, { id: s.id, name: s.name, closed: Boolean(s.fold) }]));
+    const rows = await odoo("helpdesk.stage", "search_read", [[]], { fields: ["name", "fold", "sequence", "team_ids"], order: "sequence", context: { active_test: false } });
+    return new Map(rows.map((s) => [s.id, { id: s.id, name: s.name, closed: Boolean(s.fold), teams: s.team_ids || [] }]));
   });
 
-// The subtype that makes a message an internal note.
-const noteSubtype = () =>
-  cached("note", async () => {
-    const rows = await odoo("ir.model.data", "search_read", [[["module", "=", "mail"], ["name", "=", "mt_note"]]], { fields: ["res_id"], limit: 1 });
+// A message subtype's id, by its name in Odoo's own data: "mt_note" makes a
+// message an internal note, "mt_comment" one the customer is meant to see.
+const subtype = (name) =>
+  cached(name, async () => {
+    const rows = await odoo("ir.model.data", "search_read", [[["module", "=", "mail"], ["name", "=", name]]], { fields: ["res_id"], limit: 1 });
     return rows[0]?.res_id || null;
+  });
+
+// Team id → where its tickets are answered from: the team's own address at
+// Odoo, the one that takes a customer's answer back to their ticket.
+const teams = () =>
+  cached("teams", async () => {
+    const rows = await odoo("helpdesk.team", "search_read", [[]], { fields: ["name", "alias_email", "alias_domain_id"], context: { active_test: false } });
+    return new Map(rows.map((t) => [t.id, { id: t.id, name: str(t.name), address: str(t.alias_email).toLowerCase(), aliasDomainId: refId(t.alias_domain_id) }]));
   });
 
 // The contacts that are the team's own logins: a message written by one of
@@ -105,6 +122,31 @@ export function statusFor(stage, current) {
   if (stage?.closed) return closedNow ? now : "Closed";
   if (now && !closedNow) return now;
   return /hold/i.test(stage?.name || "") ? "Awaiting Response" : "Open";
+}
+
+/**
+ * The Odoo stage a ticket has to move to when Care gives it `status`, or null
+ * when it can stay where it is. `stageList` is the team's stages in Odoo's
+ * order. Only three things are told to Odoo: closed, waiting, being worked on.
+ */
+export function stageFor(status, stageList, currentId) {
+  const current = stageList.find((s) => s.id === currentId);
+  if (/closed/i.test(str(status))) {
+    if (current?.closed) return null;
+    const closed = stageList.filter((s) => s.closed);
+    // "Cancelled" is folded too. It is not what closing a ticket means — but
+    // it is what junk is: there was never a case to solve
+    const cancelled = closed.find((s) => /cancel/i.test(s.name));
+    if (/spam/i.test(str(status)) && cancelled) return cancelled.id;
+    return (closed.find((s) => s !== cancelled) || closed[0])?.id ?? null;
+  }
+  const open = stageList.filter((s) => !s.closed);
+  const hold = open.find((s) => /hold|wait/i.test(s.name));
+  if (/hold|await|waiting|pending/i.test(str(status))) return hold && hold.id !== currentId ? hold.id : null;
+  // any other status is a ticket someone is working on
+  if (current && !current.closed && current.id !== hold?.id) return null;
+  const working = open.filter((s) => s.id !== hold?.id);
+  return (working.find((s) => /progress/i.test(s.name)) || working[working.length - 1] || open[0])?.id ?? null;
 }
 
 /** An Odoo ticket record → Care's ticket. `known` is what Care already holds for it. */
@@ -142,6 +184,49 @@ export async function fetchOdooTicket(id, known) {
   }
   if (!t.active) return null;
   return toCareTicket(t, (await stages()).get(refId(t.stage_id)), known);
+}
+
+/**
+ * Several tickets at once: Care's id → the ticket as Care shows it. One that
+ * Odoo has archived or deleted is not in the answer. `known` holds what Care
+ * already has for each, by the same id.
+ */
+export async function fetchOdooTickets(ids, known = new Map()) {
+  const out = new Map();
+  if (!ids.length) return out;
+  const [rows, byStage] = await Promise.all([
+    odoo("helpdesk.ticket", "search_read", [[["id", "in", ids.map(odooId)], ["active", "=", true]]], { fields: TICKET_FIELDS }),
+    stages(),
+  ]);
+  for (const t of rows) out.set(careId(t.id), toCareTicket(t, byStage.get(refId(t.stage_id)), known.get(careId(t.id))));
+  return out;
+}
+
+// ── what happened in Odoo since Care last looked (odoo-sync.js) ──
+/**
+ * The emails that reached tickets after message `afterId`, oldest first:
+ * { id, ticketId (Care's), time (when Odoo got it), incoming }. An email from
+ * one of the team's own logins is not the customer's.
+ */
+export async function odooEmailsAfter(afterId, { limit = 300 } = {}) {
+  const [rows, team] = await Promise.all([
+    odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["message_type", "=", "email"], ["id", ">", Number(afterId) || 0]]], { fields: ["res_id", "create_date", "author_id"], order: "id asc", limit }),
+    staff(),
+  ]);
+  return rows.map((m) => ({ id: m.id, ticketId: careId(m.res_id), time: odooTime(m.create_date), incoming: !team.has(refId(m.author_id)) }));
+}
+
+/** The id of the newest thing written on any ticket: where "after this" starts. */
+export async function lastOdooMessageId() {
+  const rows = await odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"]]], { fields: ["create_date"], order: "id desc", limit: 1 });
+  return rows[0]?.id || 0;
+}
+
+/** Odoo's own numbers of the tickets it has opened since `sinceIso`, oldest first. */
+export async function odooTicketsSince(sinceIso) {
+  const since = new Date(sinceIso).toISOString().slice(0, 19).replace("T", " "); // as Odoo writes a time
+  const rows = await odoo("helpdesk.ticket", "search_read", [[["create_date", ">=", since], ["active", "=", true]]], { fields: ["create_date"], order: "id asc" });
+  return rows.map((t) => ({ odooId: t.id, createdTime: odooTime(t.create_date) }));
 }
 
 export async function getOdooTicketPhone(id) {
@@ -201,7 +286,7 @@ async function readThread(id) {
   const outgoing = rows.filter((m) => m.message_type !== "email");
   const partnerIds = [...new Set(outgoing.flatMap((m) => m.partner_ids || []))];
   const [note, team, fileRows, partnerRows] = await Promise.all([
-    noteSubtype(),
+    subtype("mt_note"),
     staff(),
     fileIds.length ? odoo("ir.attachment", "search_read", [[["id", "in", fileIds], ["res_model", "=", "helpdesk.ticket"], ["res_id", "=", ticketId]]], { fields: ["name", "file_size"] }) : [],
     partnerIds.length ? odoo("res.partner", "read", [partnerIds, ["email"]]) : [],
@@ -327,4 +412,182 @@ export async function fetchOdooImages(id, conversation, { maxImages = 4, maxByte
     }
   }
   return images;
+}
+
+// ── changing a ticket ────────────────────────────────────────
+// The name customers already see on the team's replies.
+const SENDER_NAME = "Customer Service Stylish Sinks and Faucets";
+
+const escapeHtml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** Plain text as HTML: a paragraph per blank line, line breaks kept, nothing read as a tag. */
+export function textToHtml(text) {
+  const t = String(text || "").replace(/\r\n?/g, "\n").trim();
+  if (!t) return "";
+  return t.split(/\n{2,}/).map((p) => `<p>${escapeHtml(p).replace(/\n/g, "<br>")}</p>`).join("");
+}
+
+// "a@x.com, Bea <b@y.com>; a@x.com" → the addresses in it, once each
+function addressesIn(v) {
+  const found = String(Array.isArray(v) ? v.join(",") : v || "").match(new RegExp(ADDRESS.source, "g")) || [];
+  return [...new Set(found.map((a) => a.toLowerCase()))];
+}
+
+// The ids of files that are on THIS ticket, as numbers. An id of another
+// ticket's file — or of anything else kept in Odoo — is refused: Care's login
+// can read every file there, an agent only what is on the ticket they have open.
+async function ownFiles(ticketId, attachmentIds) {
+  const ids = [...new Set((attachmentIds || []).map(Number))];
+  if (!ids.length) return [];
+  if (ids.some((n) => !Number.isSafeInteger(n) || n <= 0)) throw Object.assign(new Error("Invalid attachment"), { status: 400 });
+  const rows = await odoo("ir.attachment", "search_read", [[["id", "in", ids], ["res_model", "=", "helpdesk.ticket"], ["res_id", "=", ticketId]]], { fields: ["name"] });
+  if (rows.length !== ids.length) throw Object.assign(new Error("That file is not on this ticket"), { status: 404 });
+  return ids;
+}
+
+/**
+ * A file put on the ticket so that a reply or a note can carry it: what
+ * zoho.uploadTicketAttachment gives. It is the ticket's from then on, sent or not.
+ */
+export async function uploadOdooAttachment(id, { buffer, filename, mime }) {
+  const t = await readTicket(id, ["name"]);
+  const name = str(filename) || "attachment";
+  const bytes = Buffer.from(buffer);
+  const values = { name, datas: bytes.toString("base64"), res_model: "helpdesk.ticket", res_id: t.id };
+  if (str(mime)) values.mimetype = str(mime).split(";")[0].trim();
+  const fileId = await odoo("ir.attachment", "create", [values], {}, { timeoutMs: 60_000 });
+  return { id: String(fileId), name, size: bytes.length };
+}
+
+/**
+ * The email Odoo is asked to send for a reply: the values of a mail.mail on
+ * the ticket. `ticket` is Odoo's record, `team` where it is answered from,
+ * `last` the customer's latest email (the one being answered) and `comment`
+ * the id of the subtype customers see. `attachmentIds` are already checked.
+ */
+export function replyValues({ ticket, team, last, comment }, { to, cc, content, contentType = "html", attachmentIds = [] }) {
+  const recipients = addressesIn(to);
+  if (!recipients.length) throw Object.assign(new Error("Missing customer email address for reply."), { status: 400 });
+  if (!str(content)) throw Object.assign(new Error("Empty reply"), { status: 400 });
+  if (!team?.address) {
+    const which = team ? `Odoo's team "${team.name}" has` : "This ticket has no team in Odoo, and so";
+    throw Object.assign(new Error(`${which} no email address to reply from`), { status: 422 });
+  }
+  const html = contentType === "html" ? String(content) : textToHtml(content);
+  const sender = `"${SENDER_NAME}" <${team.address}>`;
+  const subject = str(ticket.name) || "(no subject)";
+  const copies = addressesIn(cc).filter((a) => !recipients.includes(a));
+  const values = {
+    model: "helpdesk.ticket",
+    res_id: ticket.id,
+    message_type: "email_outgoing",
+    subject: /^re:/i.test(subject) ? subject : `Re: ${subject}`,
+    body: html, // what the ticket shows
+    body_html: html, // what is sent
+    email_from: sender,
+    reply_to: sender, // the answer comes back to the team's address, and so to the ticket
+    email_to: recipients.join(", "),
+    is_notification: true, // the message stays on the ticket
+    auto_delete: false, // and so does the mail: its state says whether it left
+  };
+  if (comment) values.subtype_id = comment;
+  if (copies.length) values.email_cc = copies.join(", ");
+  if (attachmentIds.length) values.attachment_ids = [[6, 0, attachmentIds]];
+  if (last?.id) values.parent_id = last.id;
+  if (str(last?.message_id)) {
+    // so the customer's mail program files it under the email it answers
+    values.references = str(last.message_id);
+    values.headers = JSON.stringify({ "In-Reply-To": str(last.message_id) });
+  }
+  if (team.aliasDomainId) values.record_alias_domain_id = team.aliasDomainId;
+  if (refId(ticket.company_id)) values.record_company_id = refId(ticket.company_id);
+  return values;
+}
+
+// Has Odoo send the mail now, and gives the id of its message on the ticket.
+// A reply only counts as sent when Odoo says it left. One Odoo says did not
+// leave is taken off the ticket, so the conversation never shows a reply the
+// customer did not get; one Odoo never answered about is left for a person to
+// look at, since it may have gone.
+async function deliver(mailId) {
+  let unanswered = null;
+  try {
+    await odoo("mail.mail", "send", [[mailId]], {}, { timeoutMs: 60_000 });
+  } catch (e) {
+    unanswered = e;
+  }
+  const rows = await odoo("mail.mail", "search_read", [[["id", "=", mailId]]], { fields: ["state", "failure_reason", "mail_message_id"], limit: 1 });
+  const mail = rows[0];
+  if (mail?.state === "sent") return String(refId(mail.mail_message_id));
+  // Odoo answering with an error undid the sending; no answer at all says nothing
+  const sure = mail?.state === "exception" || !unanswered || typeof unanswered.odoo === "string";
+  const why = (str(mail?.failure_reason) || unanswered?.message || "Odoo did not send it").split("\n")[0].slice(0, 200);
+  if (!mail || !sure) {
+    throw Object.assign(new Error(`Odoo did not confirm the reply was sent (${why}). Look at the conversation before sending it again.`), { status: 502 });
+  }
+  await odoo("mail.message", "unlink", [[refId(mail.mail_message_id)]]).catch((e) => console.error(`[odoo] a reply that was not sent is still on its ticket: ${e.message}`));
+  throw Object.assign(new Error(`The reply was not sent: ${why}`), { status: 502 });
+}
+
+/** Emails the customer from the ticket: what zoho.sendReply does. Gives { id } of the new message. */
+export async function sendOdooReply(id, reply) {
+  const t = await readTicket(id, ["name", "team_id", "company_id"]);
+  const [byTeam, comment, files, emails] = await Promise.all([
+    teams(),
+    subtype("mt_comment"),
+    ownFiles(t.id, reply?.attachmentIds),
+    odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["res_id", "=", t.id], ["message_type", "=", "email"]]], { fields: ["message_id"], order: "id desc", limit: 1 }),
+  ]);
+  const values = replyValues({ ticket: t, team: byTeam.get(refId(t.team_id)), last: emails[0], comment }, { ...reply, attachmentIds: files });
+  const mailId = await odoo("mail.mail", "create", [values]);
+  return { id: await deliver(mailId) };
+}
+
+/** A note only the team sees: what zoho.addTicketComment does. Nobody is emailed. */
+export async function addOdooNote(id, content, attachmentIds) {
+  const ticketId = odooId(id);
+  const files = await ownFiles(ticketId, attachmentIds);
+  if (!str(content) && !files.length) throw Object.assign(new Error("Empty note"), { status: 400 });
+  const posted = await odoo("helpdesk.ticket", "message_post", [[ticketId]], {
+    body: textToHtml(content),
+    body_is_html: true,
+    message_type: "comment",
+    subtype_xmlid: "mail.mt_note",
+    attachment_ids: files,
+    // writing a note must not make Care's login a follower of the ticket,
+    // who would then be emailed everything the customer writes
+    context: { mail_post_autofollow_author_skip: true, mail_create_nosubscribe: true },
+  });
+  return { id: String(Array.isArray(posted) ? posted[0] : posted) };
+}
+
+/**
+ * Care's status, told to Odoo as far as Odoo can hold it: the ticket moves to
+ * the stage that says closed, waiting or being worked on. The status itself
+ * stays Care's (statusFor reads it back).
+ */
+export async function setOdooStatus(id, status) {
+  if (!str(status)) throw Object.assign(new Error("Missing status"), { status: 400 });
+  const t = await readTicket(id, ["stage_id", "team_id"]);
+  const all = [...(await stages()).values()];
+  const teamId = refId(t.team_id);
+  const own = all.filter((s) => !s.teams.length || s.teams.includes(teamId));
+  const next = stageFor(status, own.length ? own : all, refId(t.stage_id));
+  if (next) await odoo("helpdesk.ticket", "write", [[t.id], { stage_id: next }]);
+  return { status: str(status) };
+}
+
+export async function renameOdooTicket(id, subject) {
+  if (!str(subject)) throw Object.assign(new Error("Missing subject"), { status: 400 });
+  await odoo("helpdesk.ticket", "write", [[odooId(id)], { name: str(subject) }]);
+  return { subject: str(subject) };
+}
+
+/**
+ * Takes the ticket out of sight: archived in Odoo, where it can be restored.
+ * Odoo has no spam box and no bin, so junk and deleted tickets both end here.
+ */
+export async function archiveOdooTicket(id) {
+  await odoo("helpdesk.ticket", "write", [[odooId(id)], { active: false }]);
+  return { archived: true };
 }

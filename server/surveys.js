@@ -12,7 +12,7 @@
 
 import crypto from "node:crypto";
 import { supabase } from "./supabase.js";
-import { sendReply } from "./zoho.js";
+import { sendReply } from "./desk.js"; // the survey leaves from wherever the ticket lives
 import { getSettings } from "./settings.js";
 
 export const QUESTIONS = {

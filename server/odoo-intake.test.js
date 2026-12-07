@@ -273,3 +273,119 @@ test("a reply's text is read from Odoo too, and its files go on the note", async
   assert.deepEqual(s.desk.comments[0], { id: "900", content: "Customer reply by email (Odoo ticket #16) — Jane Doe <jane@example.com>:\n\nStill leaking, photo attached", attachmentIds: ["U1"] });
   assert.equal(s.desk.attached.length, 0); // on the note, not a second time on the ticket
 });
+
+// ── with ODOO_DESK on: a new ticket stays in Odoo ────────────
+// Odoo as the place tickets are kept: what Care would list for ticket n.
+const odooHome = ({ gone = false, fail = null } = {}) => ({
+  asked: [],
+  async ticket(id) {
+    this.asked.push(id);
+    if (fail) throw fail;
+    return gone ? null : { id, number: id.slice(5), subject: "Sink arrived damaged", status: "Open", channel: "Email", customerName: "Jane Doe", customerEmail: "jane@example.com" };
+  },
+});
+
+test("kept in Odoo: nothing is opened in Zoho, and Care lists the ticket under its Odoo id", async () => {
+  const s = setup({}, undefined, fakeOdoo({ record: saved(), afterAsks: 1, files: [photo] }));
+  const home = odooHome();
+  const r = await receiveOdooTicket(body({ description: false }), { ...s.deps, home });
+  assert.deepEqual(r, { careTicketId: "odoo:15", number: "15", action: "created" });
+  assert.deepEqual(home.asked, ["odoo:15"]);
+  assert.equal(s.desk.created.length, 0);
+  assert.deepEqual([s.mirrored[0].tickets[0].id, s.mirrored[0].extra], ["odoo:15", { odoo_ticket_id: 15 }]);
+  assert.deepEqual(s.db.tables.odoo_inbound.map((x) => [x.odoo_ticket_id, x.care_ticket_id, x.kind]), [[15, "odoo:15", "created"]]);
+  // its files are in Odoo already: none is copied anywhere
+  assert.deepEqual([s.odoo.fileAsks, s.desk.attached.length], [0, 0]);
+  // the same id again changes nothing
+  assert.deepEqual(await receiveOdooTicket(body(), { ...s.deps, home }), { careTicketId: "odoo:15", action: "duplicate" });
+  assert.equal(s.mirrored.length, 1);
+});
+
+test("kept in Odoo: an answer to an email Zoho sent still joins its Zoho ticket", async () => {
+  const record = saved({ id: 16, name: "RE: Your sink [## 42345 ##]", description: "<div>Still leaking</div>" });
+  const s = setup({}, { tickets: [{ id: "900", number: "42345", status: "Open" }] }, fakeOdoo({ record }));
+  const home = odooHome();
+  const r = await receiveOdooTicket(body({ _id: 16, name: "RE: Your sink [## 42345 ##]" }), { ...s.deps, home });
+  assert.deepEqual([r.action, r.careTicketId, home.asked.length, s.mirrored.length], ["reply", "900", 0, 0]);
+});
+
+test("kept in Odoo: a ticket Odoo cannot show is opened in Zoho instead of being lost", async () => {
+  for (const [why, odoo, home] of [
+    ["never saved", fakeOdoo({ record: null }), odooHome()],
+    ["archived or deleted by then", fakeOdoo({ record: saved() }), odooHome({ gone: true })],
+    ["unreadable for the list", fakeOdoo({ record: saved() }), odooHome({ fail: new Error("Odoo error: boom") })],
+  ]) {
+    const s = setup({}, undefined, odoo);
+    const [r] = await silent(() => receiveOdooTicket(body(), { ...s.deps, home }));
+    assert.deepEqual([r.action, r.careTicketId, s.desk.created.length], ["created", "Z1", 1], why);
+  }
+});
+
+test("kept in Odoo: a ticket that could not be listed gives its claim back, to be taken in again", async () => {
+  const s = setup({}, undefined, fakeOdoo({ record: saved() }));
+  const deps = { ...s.deps, home: odooHome(), mirror: async () => { throw new Error("database is down"); } };
+  await assert.rejects(receiveOdooTicket(body(), deps), /database is down/);
+  assert.equal(s.db.tables.odoo_inbound.length, 0);
+  assert.equal(s.desk.created.length, 0, "and it is not opened in Zoho behind Odoo's back");
+  // the next attempt works
+  const r = await receiveOdooTicket(body(), { ...s.deps, home: odooHome() });
+  assert.deepEqual([r.careTicketId, s.db.tables.odoo_inbound[0].care_ticket_id], ["odoo:15", "odoo:15"]);
+});
+
+// ── with ODOO_DESK on: junk is filed, not hidden ─────────────
+const pitch = () => saved({ description: "<p>Dear Sir, we are a freight forwarder offering competitive ocean freight rates from China to Canada. Send us your needs.</p>" });
+const withStatus = (home, fail = null) => Object.assign(home, { statuses: [], async status(id, status) { if (fail) throw fail; this.statuses.push([id, status]); } });
+
+test("kept in Odoo: junk is listed closed, under its own status, as automated mail — and Odoo's stage is told", async () => {
+  const s = setup({}, undefined, fakeOdoo({ record: pitch() }));
+  const home = withStatus(odooHome());
+  const screened = [];
+  const screen = async (mail) => { screened.push(mail); return { spam: true, reason: "a cold sales pitch for freight" }; };
+  const log = console.log; console.log = () => {};
+  let r;
+  try { r = await receiveOdooTicket(body(), { ...s.deps, home, screen }); } finally { console.log = log; }
+  assert.deepEqual(r, { careTicketId: "odoo:15", number: "15", action: "created", spam: true });
+  // screened on what Odoo saved: who wrote, about what, and the text without its markup
+  assert.deepEqual(screened, [{ subject: "Sink arrived damaged", name: "Jane Doe", email: "jane@example.com", text: "Dear Sir, we are a freight forwarder offering competitive ocean freight rates from China to Canada. Send us your needs." }]);
+  const { tickets, extra } = s.mirrored[0];
+  assert.equal(tickets[0].status, "Closed Spam");
+  assert.ok(!Number.isNaN(Date.parse(tickets[0].closedTime)));
+  assert.deepEqual([extra.odoo_ticket_id, extra.category], [15, "notification"]);
+  assert.deepEqual(home.statuses, [["odoo:15", "Closed Spam"]]);
+  assert.equal(s.desk.created.length, 0);
+});
+
+test("kept in Odoo: a ticket that is not junk is listed open, with no label put on it", async () => {
+  const s = setup({}, undefined, fakeOdoo({ record: saved() }));
+  const home = withStatus(odooHome());
+  const r = await receiveOdooTicket(body(), { ...s.deps, home, screen: async () => ({ spam: false, reason: "a customer" }) });
+  assert.deepEqual(r, { careTicketId: "odoo:15", number: "15", action: "created" });
+  assert.deepEqual([s.mirrored[0].tickets[0].status, s.mirrored[0].extra, home.statuses.length], ["Open", { odoo_ticket_id: 15 }, 0]);
+});
+
+test("kept in Odoo: a screening that fails, or answers anything but a plain yes, leaves the ticket for an agent", async () => {
+  for (const screen of [async () => { throw new Error("boom"); }, async () => ({ spam: "yes" }), async () => null]) {
+    const s = setup({}, undefined, fakeOdoo({ record: pitch() }));
+    const home = withStatus(odooHome());
+    const [r] = await silent(() => receiveOdooTicket(body(), { ...s.deps, home, screen }));
+    assert.deepEqual([r.careTicketId, r.spam, s.mirrored[0].tickets[0].status, home.statuses.length], ["odoo:15", undefined, "Open", 0]);
+  }
+});
+
+test("kept in Odoo: junk is filed in Care even when Odoo's stage could not be changed", async () => {
+  const s = setup({}, undefined, fakeOdoo({ record: pitch() }));
+  const home = withStatus(odooHome(), new Error("Odoo did not answer (timed out)"));
+  const log = console.log; console.log = () => {};
+  let out;
+  try { out = await silent(() => receiveOdooTicket(body(), { ...s.deps, home, screen: async () => ({ spam: true, reason: "pitch" }) })); } finally { console.log = log; }
+  const [r, said] = out;
+  assert.deepEqual([r.spam, s.mirrored[0].tickets[0].status, s.db.tables.odoo_inbound[0].care_ticket_id], [true, "Closed Spam", "odoo:15"]);
+  assert.match(said.join(" "), /its stage in Odoo was not changed/);
+});
+
+test("opened in Zoho, as today, a ticket is not screened here: Zoho decides what is spam", async () => {
+  const s = setup({}, undefined, fakeOdoo({ record: pitch() }));
+  let asked = 0;
+  const r = await receiveOdooTicket(body(), { ...s.deps, screen: async () => { asked++; return { spam: true, reason: "pitch" }; } });
+  assert.deepEqual([r.careTicketId, asked], ["Z1", 0]);
+});

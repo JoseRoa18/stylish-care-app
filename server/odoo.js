@@ -4,6 +4,11 @@
 // Care ticket the way the Wix chat and the team's own "New ticket" do: opened
 // in Zoho Desk, then mirrored into the tickets table.
 //
+// With ODOO_DESK on, a new ticket is not copied to Zoho at all: it stays in
+// Odoo, and Care lists it under the id "odoo:<n>" and reads and answers it
+// there (desk.js). What the customer writes on it afterwards never comes
+// through here — Odoo only announces NEW tickets — so odoo-sync.js asks for it.
+//
 // What Odoo's webhook action is like decides most of this file (Odoo 18,
 // base/models/ir_actions.py, _run_action_webhook):
 //   · it cannot send headers, so the route takes its token in the URL;
@@ -29,8 +34,9 @@
 import { supabase } from "./supabase.js";
 import * as zoho from "./zoho.js";
 import { upsertTickets } from "./tickets-sync.js";
-import { customerOf, readOdooRecord, readOdooFiles } from "./odoo-desk.js";
-import { odooConfigured } from "./odoo-rpc.js";
+import { customerOf, readOdooRecord, readOdooFiles, fetchOdooTicket, setOdooStatus, careId, isOdooId } from "./odoo-desk.js";
+import { odooConfigured, odooIsDesk } from "./odoo-rpc.js";
+import { judgeSpam, SPAM_STATUS } from "./spam.js";
 
 // Zoho Desk writes "[## 12345 ##]" into the subject of what it sends, so an
 // email that still carries it is the customer answering ticket 12345.
@@ -53,6 +59,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Odoo itself, to read a ticket back from. Null when Care has no Odoo login:
 // what the webhook says is all there is then.
 const odooItself = () => (odooConfigured() ? { record: readOdooRecord, files: readOdooFiles } : null);
+
+// Odoo as the place a new ticket is kept, or null while that is still Zoho.
+const odooAsDesk = () => (odooIsDesk() ? { ticket: fetchOdooTicket, status: setOdooStatus } : null);
 
 function bad(message) {
   const e = new Error(message);
@@ -198,6 +207,52 @@ async function joinTicket(t, { db, desk, source }) {
   return { careTicketId: ticket.id, number: ticket.number, action: "reply" };
 }
 
+// The ticket stays in Odoo, where it already is: Care lists it, and reads its
+// conversation and files from Odoo when someone opens it. Null when Odoo is
+// not where tickets are kept, or cannot show this one (never saved, archived,
+// unreadable): the caller opens it in Zoho then, so it is never dropped.
+//
+// Zoho kept junk out of the inbox; nothing does for a ticket that never goes
+// there, so each one is screened here (spam.js). Junk is filed, not hidden: it
+// is listed like any ticket, closed under a status of its own, and labelled
+// as automated mail so it stays out of the dashboard's numbers and is sent no
+// survey. Giving it any other status puts it back.
+async function keepTicket(t, { home, mirror, screen }) {
+  if (!home || !t.saved) return null;
+  let ticket;
+  try {
+    ticket = await home.ticket(careId(t.odooId));
+  } catch (e) {
+    console.error(`[odoo] ticket ${t.odooId}: could not be read for Care's list (${e.message}), opening it in Zoho`);
+    return null;
+  }
+  if (!ticket) return null;
+  let junk = null;
+  try {
+    const verdict = await screen({ subject: t.subject, name: t.name, email: t.email, text: zoho.htmlToText(t.html) });
+    if (verdict?.spam === true) junk = verdict;
+  } catch (e) {
+    console.error(`[odoo] ticket ${t.odooId}: could not be screened for junk (${e.message}), left for an agent`);
+  }
+  const extra = { odoo_ticket_id: t.odooId };
+  if (junk) {
+    const now = new Date().toISOString();
+    Object.assign(ticket, { status: SPAM_STATUS, closedTime: now });
+    Object.assign(extra, { category: "notification", category_at: now });
+  }
+  // not caught: a ticket missing from the list is a ticket nobody sees. The
+  // claim is given back instead, and odoo-sync.js takes the ticket in again.
+  await mirror([ticket], extra);
+  if (junk) {
+    console.log(`[odoo] ticket ${t.odooId}: filed as junk (${junk.reason})`);
+    // Odoo's own stage should say so too; Care's list already does
+    try { await home.status(ticket.id, SPAM_STATUS); } catch (e) {
+      console.error(`[odoo] ticket ${t.odooId}: filed as junk in Care, but its stage in Odoo was not changed (${e.message})`);
+    }
+  }
+  return { careTicketId: ticket.id, number: ticket.number, action: "created", ...(junk ? { spam: true } : {}) };
+}
+
 async function openTicket(t, { desk, mirror }) {
   const ticket = await desk.createTicket({
     subject: t.subject,
@@ -227,9 +282,11 @@ async function copyFiles(t, done, { desk, source }) {
 /**
  * One ticket from Odoo → { careTicketId, number, action }, where action is
  * created | reply | duplicate | in progress. `deps` is for the tests, which
- * pass their own database, Zoho and Odoo (`source`), and do not really wait.
+ * pass their own database, Zoho and Odoo (`source` to read a ticket back from,
+ * `home` when tickets are kept there, `screen` to tell junk), and do not
+ * really wait.
  */
-export async function receiveOdooTicket(payload, { db = supabase, desk = zoho, mirror = upsertTickets, source = odooItself(), pause = sleep } = {}) {
+export async function receiveOdooTicket(payload, { db = supabase, desk = zoho, mirror = upsertTickets, source = odooItself(), home = odooAsDesk(), screen = judgeSpam, pause = sleep } = {}) {
   if (!db) throw new Error("Supabase is not configured");
   const told = parseOdooTicket(payload);
   const seen = await claim(told, db);
@@ -239,7 +296,7 @@ export async function receiveOdooTicket(payload, { db = supabase, desk = zoho, m
   let done;
   try {
     t = await whole(told, { source, pause });
-    done = (await joinTicket(t, { db, desk, source })) || (await openTicket(t, { desk, mirror }));
+    done = (await joinTicket(t, { db, desk, source })) || (await keepTicket(t, { home, mirror, screen })) || (await openTicket(t, { desk, mirror }));
   } catch (e) {
     // nothing was created: give the id back, so sending it again can work
     await db.from("odoo_inbound").delete().eq("odoo_ticket_id", told.odooId).is("care_ticket_id", null);
@@ -250,7 +307,8 @@ export async function receiveOdooTicket(payload, { db = supabase, desk = zoho, m
     .from("odoo_inbound").update({ care_ticket_id: done.careTicketId, kind: done.action }).eq("odoo_ticket_id", told.odooId);
   if (error) throw new Error(`#${done.number} is done but could not be recorded: ${error.message}`);
   // Last, once the ledger says the ticket exists: a call cut short while
-  // copying leaves a ticket short of a file, never a second ticket.
-  if (done.action === "created") await copyFiles(t, done, { desk, source });
+  // copying leaves a ticket short of a file, never a second ticket. A ticket
+  // kept in Odoo has its files there already.
+  if (done.action === "created" && !isOdooId(done.careTicketId)) await copyFiles(t, done, { desk, source });
   return done;
 }

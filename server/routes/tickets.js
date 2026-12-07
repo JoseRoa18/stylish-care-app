@@ -21,7 +21,7 @@ import {
   getTicketPhone,
   createTicket,
   zohoConfigured,
-} from "../zoho.js";
+} from "../desk.js";
 import { upsertTickets } from "../tickets-sync.js";
 import { getCallHistory, getVoicemails, getSms } from "../ringcentral.js";
 import { generateDraft, improveDraft } from "../gemini.js";
@@ -32,7 +32,9 @@ import { lookupWayfairPos } from "../wayfair.js";
 import { lookupWalmartOrders, extractWalmartNumbers } from "../walmart.js";
 import { isBazaarvoiceAlert, parseAndDraft } from "../bazaarvoice.js";
 import { retrieveRelevant } from "../retrieval.js";
-import { touchStatus, touchTicket, removeTicketRow, relatedTickets } from "../tickets-sync.js";
+import { touchTicket, removeTicketRow, relatedTickets } from "../tickets-sync.js";
+import { isOdooId } from "../odoo-desk.js";
+import { SPAM_STATUS } from "../spam.js";
 import { recordFeedback, recordSend } from "../feedback.js";
 import { sendSurvey } from "../surveys.js";
 import { supabase } from "../supabase.js";
@@ -415,17 +417,32 @@ router.post("/:id/status", async (req, res) => {
   try {
     const { status } = req.body;
     if (!status?.trim()) return res.status(400).json({ error: "Missing status" });
+    // what it was, to tell a ticket being closed, reopened or taken out of the junk
+    let before = "";
+    try {
+      before = (await supabase.from("tickets").select("status").eq("id", req.params.id).maybeSingle()).data?.status || "";
+    } catch { /* treated as a plain change of status */ }
     const result = await updateTicketStatus(req.params.id, status);
     const next = result?.status || status;
     // Mirror it into the synced table so the inbox list stays consistent.
-    try { await touchStatus(req.params.id, next); } catch { /* next sync fixes it */ }
+    const patch = { status: next };
+    // A Zoho ticket gets its closing time from the next sync. One that lives in
+    // Odoo keeps Care's own statuses, so Care is who knows when it was closed.
+    if (isOdooId(req.params.id)) {
+      if (!/closed/i.test(next)) patch.closed_time = null;
+      else if (!/closed/i.test(before)) patch.closed_time = new Date().toISOString();
+    }
+    // Taken back out of the junk, it is a ticket again: its label as automated
+    // mail goes, and the categoriser gives it a real one.
+    if (before === SPAM_STATUS && next !== SPAM_STATUS) Object.assign(patch, { category: null, category_at: null });
+    try { await touchTicket(req.params.id, patch); } catch { /* next sync fixes it */ }
 
     // Closing a ticket sends the customer the satisfaction survey. It runs
     // after the response and never throws: a survey that cannot be sent must
     // not make closing a ticket fail, and the row is keyed on the ticket so a
     // second close sends nothing.
     let survey = null;
-    if (/closed/i.test(next)) {
+    if (/closed/i.test(next) && next !== SPAM_STATUS) { // nobody asks junk how it was served
       const { data: row } = await supabase
         .from("tickets")
         .select("id,number,customer_email,customer_name,category")

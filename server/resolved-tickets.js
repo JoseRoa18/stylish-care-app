@@ -515,7 +515,8 @@ async function candidates({ since = LEARN_START, until } = {}) {
     rows.push(...data);
     if (data.length < 1000) break;
   }
-  const zohoRows = rows.filter((r) => !String(r.id).startsWith("bb:"));
+  // only Zoho's own: "bb:" (Best Buy) and "odoo:" tickets are not read from Zoho
+  const zohoRows = rows.filter((r) => !/^[a-z]+:/i.test(String(r.id)));
   const ledger = await readLedger(zohoRows.map((r) => r.id));
   return zohoRows
     .map((r) => ({ ...r, prior: ledger.get(r.id) || null }))
