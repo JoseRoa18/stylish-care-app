@@ -353,7 +353,7 @@ function normalizeTicket(t) {
 // Trim the quoted reply chain / forwarded original from an email body so each
 // message shows only its NEW content (the prior emails are already their own
 // threads). Keeps the signal, drops the bloat — helps both the UI and the AI.
-function stripQuoted(text) {
+export function stripQuoted(text) {
   if (!text) return "";
   let t = text.replace(/\r\n/g, "\n");
   const markers = [
@@ -720,6 +720,25 @@ export async function uploadTicketAttachment(ticketId, { buffer, filename, mime 
     throw new Error(
       `Zoho upload failed (${res.status}): ${data.message || data.errorCode || "unknown"}`
     );
+  }
+  return { id: data.id, name: data.name || filename, size: Number(data.size) || buffer.length };
+}
+
+// A file put on the ticket ITSELF, not on a reply: how a ticket that came in
+// through Odoo gets the files its email brought. It shows with the ticket's
+// attachments (listTicketAttachments). Zoho takes up to 20 MB a file.
+export async function addTicketAttachment(ticketId, { buffer, filename, mime }) {
+  const token = await getAccessToken();
+  const fd = new FormData();
+  fd.append("file", new Blob([buffer], { type: mime || "application/octet-stream" }), filename || "attachment");
+  const res = await fetch(`${ZOHO_API_BASE}/tickets/${ticketId}/attachments`, {
+    method: "POST",
+    headers: { Authorization: `Zoho-oauthtoken ${token}`, orgId: ZOHO_ORG_ID },
+    body: fd,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.id) {
+    throw new Error(`Zoho attachment failed (${res.status}): ${data.message || data.errorCode || "unknown"}`);
   }
   return { id: data.id, name: data.name || filename, size: Number(data.size) || buffer.length };
 }

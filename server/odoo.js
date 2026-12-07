@@ -18,11 +18,19 @@
 //   · an empty field comes as `false`, and the team as a bare id, an
 //     [id, name] pair or an object, depending on how the action reads it;
 //   · the partner's name and address BOTH come as an email header:
-//     "Wayfair Operations" <WayfairOps1@wayfair.com>.
+//     "Wayfair Operations" <WayfairOps1@wayfair.com>;
+//   · it goes out the instant the ticket is created, BEFORE Odoo has put the
+//     email's text and files on it and before any of it is saved. For every
+//     email that comes in, the webhook's description is empty and the ticket
+//     cannot be read yet. So the webhook is only the news that ticket N
+//     exists: the ticket itself is read back from Odoo (odoo-desk.js) once it
+//     has been saved, a moment later, and its files with it.
 
 import { supabase } from "./supabase.js";
 import * as zoho from "./zoho.js";
 import { upsertTickets } from "./tickets-sync.js";
+import { customerOf, readOdooRecord, readOdooFiles } from "./odoo-desk.js";
+import { odooConfigured } from "./odoo-rpc.js";
 
 // Zoho Desk writes "[## 12345 ##]" into the subject of what it sends, so an
 // email that still carries it is the customer answering ticket 12345.
@@ -35,6 +43,16 @@ const STALE_MS = 2 * 60_000;
 // the 64k that fields of this kind usually stop at.
 const MAX_BODY = 60_000;
 const MAX_NOTE = 30_000;
+
+// When to ask Odoo for a ticket it has announced: at once (a ticket sent by
+// hand is already saved), then after each of these pauses. Odoo saves a new
+// one about a second after its webhook gives up; this allows it eight.
+const WAITS = [0, 1500, 1500, 2000, 3000];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Odoo itself, to read a ticket back from. Null when Care has no Odoo login:
+// what the webhook says is all there is then.
+const odooItself = () => (odooConfigured() ? { record: readOdooRecord, files: readOdooFiles } : null);
 
 function bad(message) {
   const e = new Error(message);
@@ -50,35 +68,19 @@ function teamOf(v) {
   return v ? String(v) : "";
 }
 
-const ADDRESS = /[^\s<>"',;]+@[^\s<>"',;]+/;
-
-// One partner field → its two halves. With a <…> the name is what comes before
-// it, without its quotes, and the address what is inside; without one the
-// value is an address or a plain name, whichever it looks like. Something that
-// is not an address is never passed on as one, so a stray value in the email
-// field cannot cost the ticket.
-function mailbox(v) {
-  const s = str(v);
-  const m = s.match(/^([^<]*)<([^<>]*)>/);
-  const address = (m ? m[2] : s).match(ADDRESS)?.[0] || "";
-  const name = (m ? m[1] : address ? "" : s).replace(/\\?"/g, "").trim().replace(/^'(.*)'$/, "$1").trim();
-  return { name, address };
-}
-
 /** Odoo's JSON → what a ticket needs, or an error saying what is wrong with it. */
 export function parseOdooTicket(b) {
   const odooId = Number(b?._id);
   if (!Number.isSafeInteger(odooId) || odooId <= 0) throw bad("_id is required: the Odoo ticket id");
   if (b._model && b._model !== "helpdesk.ticket") throw bad(`not a helpdesk ticket: ${b._model}`);
-  const named = mailbox(b.partner_name);
-  const from = mailbox(b.partner_email);
-  const address = from.address || named.address;
+  // a value in the email field that is not an address is never passed on as
+  // one (customerOf), so a stray value there cannot cost the ticket
+  const who = customerOf(b.partner_name, b.partner_email);
   return {
     odooId,
     subject: (str(b.name) || `Odoo ticket #${str(b.ticket_ref) || odooId}`).slice(0, 255),
-    // no name in either field: what the address has before its @
-    name: named.name || from.name || address.split("@")[0],
-    email: address.toLowerCase(),
+    name: who.name,
+    email: who.email,
     html: str(b.description),
     team: teamOf(b.team_id),
   };
@@ -87,7 +89,7 @@ export function parseOdooTicket(b) {
 // The email's body, safe to store and to show: no scripts, and no inline
 // (data:) images — one photo pasted into an email is megabytes of base64. When
 // the markup alone is still too long, plain text rather than HTML cut mid-tag.
-function safeBody(t) {
+export function safeBody(t) {
   const html = zoho.sanitizeEmailHtml(t.html).replace(/<img[^>]*src=["']?data:[^>]*>/gi, "");
   if (html.length <= MAX_BODY) return html;
   const text = zoho.htmlToText(html);
@@ -118,13 +120,49 @@ async function claim(t, db) {
   return { mine: false, careTicketId: null };
 }
 
+// The ticket as Odoo saved it, in place of what its webhook said. Never costs
+// the ticket: when Odoo cannot be read, or never saves it, what the webhook
+// sent is used, as it was before Care could read Odoo.
+async function whole(told, { source, pause }) {
+  if (!source) return told;
+  for (const ms of WAITS) {
+    if (ms) await pause(ms);
+    let record;
+    try {
+      record = await source.record(told.odooId);
+    } catch (e) {
+      console.error(`[odoo] ticket ${told.odooId}: could not be read back from Odoo (${e.message}), using what the webhook sent`);
+      return told;
+    }
+    if (record) return { ...parseOdooTicket({ ...record, _id: told.odooId }), saved: true };
+  }
+  const waited = WAITS.reduce((a, b) => a + b, 0) / 1000;
+  console.error(`[odoo] ticket ${told.odooId}: Odoo had not saved it after ${waited} s, using what the webhook sent`);
+  return told;
+}
+
+// The files the email brought, read from Odoo. None when there is no Odoo to
+// read or it never saved the ticket; a failure here costs the files, not the
+// ticket.
+async function filesOf(t, source) {
+  if (!source || !t.saved) return [];
+  try {
+    const { files, skipped } = await source.files(t.odooId);
+    if (skipped.length) console.error(`[odoo] ticket ${t.odooId}: ${skipped.length} file(s) left in Odoo, too big or too many`);
+    return files;
+  } catch (e) {
+    console.error(`[odoo] ticket ${t.odooId}: its files could not be read from Odoo (${e.message})`);
+    return [];
+  }
+}
+
 // The customer answering a ticket we already have: the message joins it. Zoho's
 // API cannot add an incoming email to a ticket, so it goes in as an internal
 // note (as the Wix chat's follow-ups do — notes show inline in the thread), and
 // the ticket is put back in front of the team as a reply by email would.
 // Null when there is no such ticket to join: the caller opens a new one, so the
 // message is never dropped.
-async function joinTicket(t, { db, desk }) {
+async function joinTicket(t, { db, desk, source }) {
   const number = t.subject.match(TICKET_TAG)?.[1];
   if (!number) return null;
   const { data, error } = await db.from("tickets").select("id,number,status").eq("number", number).limit(1);
@@ -133,8 +171,17 @@ async function joinTicket(t, { db, desk }) {
   if (!ticket || /^[a-z]+:/i.test(ticket.id)) return null; // not a Zoho ticket ("bb:" threads)
   const who = [t.name, t.email && `<${t.email}>`].filter(Boolean).join(" ") || "customer";
   const text = zoho.htmlToText(t.html).slice(0, MAX_NOTE) || "(empty message)";
+  // the files the reply brought go on the note itself
+  const attachmentIds = [];
+  for (const f of await filesOf(t, source)) {
+    try {
+      attachmentIds.push((await desk.uploadTicketAttachment(ticket.id, { buffer: f.buffer, filename: f.name, mime: f.mime })).id);
+    } catch (e) {
+      console.error(`[odoo] ticket ${t.odooId}: a file was not copied to #${number} (${e.message})`);
+    }
+  }
   try {
-    await desk.addTicketComment(ticket.id, `Customer reply by email (Odoo ticket #${t.odooId}) — ${who}:\n\n${text}`);
+    await desk.addTicketComment(ticket.id, `Customer reply by email (Odoo ticket #${t.odooId}) — ${who}:\n\n${text}`, attachmentIds.length ? attachmentIds : undefined);
   } catch (e) {
     if (e.auth) throw e;
     console.error(`[odoo] ticket ${t.odooId}: could not join #${number} (${e.message}), opening a new one`);
@@ -166,28 +213,44 @@ async function openTicket(t, { desk, mirror }) {
   return { careTicketId: ticket.id, number: ticket.number, action: "created" };
 }
 
+// The email's files, onto the new ticket: they show with its attachments.
+async function copyFiles(t, done, { desk, source }) {
+  for (const f of await filesOf(t, source)) {
+    try {
+      await desk.addTicketAttachment(done.careTicketId, { buffer: f.buffer, filename: f.name, mime: f.mime });
+    } catch (e) {
+      console.error(`[odoo] ticket ${t.odooId}: a file was not copied to #${done.number} (${e.message})`);
+    }
+  }
+}
+
 /**
  * One ticket from Odoo → { careTicketId, number, action }, where action is
  * created | reply | duplicate | in progress. `deps` is for the tests, which
- * pass their own database and Zoho.
+ * pass their own database, Zoho and Odoo (`source`), and do not really wait.
  */
-export async function receiveOdooTicket(payload, { db = supabase, desk = zoho, mirror = upsertTickets } = {}) {
+export async function receiveOdooTicket(payload, { db = supabase, desk = zoho, mirror = upsertTickets, source = odooItself(), pause = sleep } = {}) {
   if (!db) throw new Error("Supabase is not configured");
-  const t = parseOdooTicket(payload);
-  const seen = await claim(t, db);
+  const told = parseOdooTicket(payload);
+  const seen = await claim(told, db);
   if (!seen.mine) return { careTicketId: seen.careTicketId, action: seen.careTicketId ? "duplicate" : "in progress" };
 
+  let t = told;
   let done;
   try {
-    done = (await joinTicket(t, { db, desk })) || (await openTicket(t, { desk, mirror }));
+    t = await whole(told, { source, pause });
+    done = (await joinTicket(t, { db, desk, source })) || (await openTicket(t, { desk, mirror }));
   } catch (e) {
     // nothing was created: give the id back, so sending it again can work
-    await db.from("odoo_inbound").delete().eq("odoo_ticket_id", t.odooId).is("care_ticket_id", null);
+    await db.from("odoo_inbound").delete().eq("odoo_ticket_id", told.odooId).is("care_ticket_id", null);
     throw e;
   }
   // the ticket exists from here on, so the claim is kept whatever happens
   const { error } = await db
-    .from("odoo_inbound").update({ care_ticket_id: done.careTicketId, kind: done.action }).eq("odoo_ticket_id", t.odooId);
+    .from("odoo_inbound").update({ care_ticket_id: done.careTicketId, kind: done.action }).eq("odoo_ticket_id", told.odooId);
   if (error) throw new Error(`#${done.number} is done but could not be recorded: ${error.message}`);
+  // Last, once the ledger says the ticket exists: a call cut short while
+  // copying leaves a ticket short of a file, never a second ticket.
+  if (done.action === "created") await copyFiles(t, done, { desk, source });
   return done;
 }

@@ -1,0 +1,275 @@
+// server/odoo-intake.test.js — run with `npm test`.
+// A ticket arriving from Odoo (receiveOdooTicket), against an in-memory
+// database, a fake Zoho and a fake Odoo: nothing real is touched or waited for.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { receiveOdooTicket, parseOdooTicket } from "./odoo.js";
+
+const tick = (ms = 1) => new Promise((r) => setTimeout(r, ms));
+
+// Just enough of the Supabase client for what odoo.js asks of it.
+function fakeDb(seed = {}) {
+  const tables = { odoo_inbound: [], tickets: [], ...seed };
+  const pk = { odoo_inbound: "odoo_ticket_id", tickets: "id" };
+  return {
+    tables,
+    from(name) {
+      const q = { op: "select", filters: [], patch: null, row: null, returning: false, single: false, n: null };
+      const match = (r) => q.filters.every(([c, v]) => (v === null ? r[c] == null : String(r[c]) === String(v)));
+      const run = async () => {
+        await tick();
+        const rows = tables[name];
+        if (!rows) return { data: null, error: { code: "PGRST205", message: `Could not find the table 'public.${name}'` } };
+        if (q.op === "insert") {
+          if (rows.some((r) => r[pk[name]] === q.row[pk[name]])) return { data: null, error: { code: "23505", message: "duplicate key" } };
+          rows.push({ care_ticket_id: null, kind: null, received_at: new Date().toISOString(), ...q.row });
+          return { data: null, error: null };
+        }
+        const hit = rows.filter(match);
+        if (q.op === "update") { hit.forEach((r) => Object.assign(r, q.patch)); return { data: q.returning ? hit.map((r) => ({ ...r })) : null, error: null }; }
+        if (q.op === "delete") { tables[name] = rows.filter((r) => !match(r)); return { data: null, error: null }; }
+        const out = hit.slice(0, q.n ?? hit.length).map((r) => ({ ...r }));
+        return { data: q.single ? out[0] ?? null : out, error: null };
+      };
+      const b = {
+        insert(row) { q.op = "insert"; q.row = row; return b; },
+        update(patch) { q.op = "update"; q.patch = patch; return b; },
+        delete() { q.op = "delete"; return b; },
+        select() { if (q.op !== "select") q.returning = true; return b; },
+        eq(c, v) { q.filters.push([c, v]); return b; },
+        is(c, v) { q.filters.push([c, v]); return b; },
+        limit(n) { q.n = n; return b; },
+        maybeSingle() { q.single = true; return b; },
+        then(res, rej) { return run().then(res, rej); },
+      };
+      return b;
+    },
+  };
+}
+
+function fakeDesk({ failCreate = 0, failComment = null, failFile = null } = {}) {
+  const d = {
+    created: [], comments: [], statuses: [], attached: [], uploaded: [],
+    async createTicket(a) {
+      await tick(15);
+      if (failCreate-- > 0) throw new Error("Zoho Desk error: boom");
+      const n = d.created.length + 1;
+      d.created.push(a);
+      return { id: `Z${n}`, number: String(50000 + n), subject: a.subject, status: "Open", channel: a.channel, customerName: a.name, customerEmail: a.email };
+    },
+    async addTicketComment(id, content, attachmentIds) { await tick(5); if (failComment) throw failComment; d.comments.push({ id, content, attachmentIds }); },
+    async updateTicketStatus(id, status) { await tick(5); d.statuses.push({ id, status }); },
+    async addTicketAttachment(id, f) { if (f.filename === failFile) throw new Error("Zoho attachment failed (500)"); d.attached.push({ id, name: f.filename, bytes: f.buffer.length, mime: f.mime }); return { id: `A${d.attached.length}` }; },
+    async uploadTicketAttachment(id, f) { if (f.filename === failFile) throw new Error("Zoho upload failed (500)"); d.uploaded.push({ id, name: f.filename }); return { id: `U${d.uploaded.length}` }; },
+  };
+  return d;
+}
+
+// Odoo as it behaves: a ticket it has just announced cannot be read until it
+// is saved, `afterAsks` questions later.
+function fakeOdoo({ record = null, afterAsks = 0, files = [], skipped = [], fail = null, failFiles = null } = {}) {
+  const o = {
+    asks: 0, fileAsks: 0,
+    async record() { o.asks++; if (fail) throw fail; return record && o.asks > afterAsks ? { ...record } : null; },
+    async files() { o.fileAsks++; if (failFiles) throw failFiles; return { files, skipped }; },
+  };
+  return o;
+}
+
+const setup = (opts = {}, seed, odoo = null) => {
+  const db = fakeDb(seed), desk = fakeDesk(opts), mirrored = [], pauses = [];
+  const mirror = async (tickets, extra) => { mirrored.push({ tickets, extra }); db.tables.tickets.push({ id: tickets[0].id, number: tickets[0].number, status: "Open", ...extra }); };
+  return { db, desk, mirrored, pauses, odoo, deps: { db, desk, mirror, source: odoo, pause: async (ms) => { pauses.push(ms); } } };
+};
+
+const body = (over = {}) => ({
+  _id: 15, _model: "helpdesk.ticket", _action: "Send to WeCare(#7)", name: "Sink arrived damaged", ticket_ref: "15",
+  partner_name: "Jane Doe", partner_email: "Jane@Example.com",
+  description: '<p onclick="x()">Hello <b>team</b></p><script>alert(1)</script><img src="data:image/png;base64,AAAA"><img src="/web/image/9">',
+  team_id: [1, "Customer Care CA"], create_date: "2026-12-04 15:30:00", ...over,
+});
+// what Odoo holds for that ticket once it is saved
+const saved = (over = {}) => ({
+  id: 15, name: "Sink arrived damaged", ticket_ref: "15", partner_name: '"Jane Doe" <Jane@Example.com>', partner_email: '"Jane Doe" <Jane@Example.com>',
+  description: "<p>The sink arrived <b>dented</b>.</p>", team_id: [1, "Customer Care CA"], ...over,
+});
+const photo = { name: "dent.jpg", mime: "image/jpeg", buffer: Buffer.from("jpeg bytes") };
+const invoice = { name: "invoice.pdf", mime: "application/pdf", buffer: Buffer.from("pdf") };
+const silent = async (fn) => { const e = console.error; const said = []; console.error = (m) => said.push(String(m)); try { return [await fn(), said]; } finally { console.error = e; } };
+
+// ── with only what the webhook says (no Odoo login) ──────────
+test("creates the ticket as an email one, sanitized, with the Odoo id on the row and in the ledger", async () => {
+  const s = setup();
+  const r = await receiveOdooTicket(body(), s.deps);
+  assert.deepEqual(r, { careTicketId: "Z1", number: "50001", action: "created" });
+  const c = s.desk.created[0];
+  assert.deepEqual([c.channel, c.name, c.email, c.subject], ["Email", "Jane Doe", "jane@example.com", "Sink arrived damaged"]);
+  assert.equal(c.description, "<p>Hello <b>team</b></p>"); // script, handler, data: and relative images gone
+  assert.deepEqual(s.mirrored[0].extra, { odoo_ticket_id: 15 });
+  assert.deepEqual(s.db.tables.odoo_inbound.map((x) => [x.odoo_ticket_id, x.care_ticket_id, x.kind, x.odoo_team]), [[15, "Z1", "created", "Customer Care CA"]]);
+
+  // the same id again creates nothing and answers with the first ticket
+  assert.deepEqual(await receiveOdooTicket(body({ name: "changed" }), s.deps), { careTicketId: "Z1", action: "duplicate" });
+  assert.equal(s.desk.created.length, 1);
+});
+
+test("five simultaneous arrivals of one _id open exactly one ticket", async () => {
+  const s = setup();
+  const rs = await Promise.all(Array.from({ length: 5 }, () => receiveOdooTicket(body(), s.deps)));
+  assert.equal(s.desk.created.length, 1);
+  assert.equal(rs.filter((r) => r.action === "created").length, 1);
+  assert.ok(rs.filter((r) => r.action !== "created").every((r) => r.action === "in progress" && r.careTicketId === null));
+});
+
+test("[## 42345 ##] joins ticket 42345 as a note, reopens it, and is not added twice", async () => {
+  const s = setup({}, { tickets: [{ id: "900", number: "42345", status: "Closed" }] });
+  const r = await receiveOdooTicket(body({ _id: 16, name: "RE: Your sink [## 42345 ##]", description: "<div>Still <b>leaking</b><br>please help</div>" }), s.deps);
+  assert.deepEqual(r, { careTicketId: "900", number: "42345", action: "reply" });
+  assert.equal(s.desk.created.length, 0);
+  assert.deepEqual(s.desk.comments[0], { id: "900", content: "Customer reply by email (Odoo ticket #16) — Jane Doe <jane@example.com>:\n\nStill leaking \nplease help", attachmentIds: undefined });
+  assert.deepEqual(s.desk.statuses, [{ id: "900", status: "Open" }]);
+  assert.equal(s.db.tables.tickets[0].status, "Open");
+  assert.equal(s.db.tables.tickets[0].odoo_ticket_id, undefined); // the original's Odoo id is not overwritten
+  assert.deepEqual(s.db.tables.odoo_inbound.map((x) => [x.odoo_ticket_id, x.care_ticket_id, x.kind]), [[16, "900", "reply"]]);
+  await receiveOdooTicket(body({ _id: 16, name: "RE: Your sink [## 42345 ##]" }), s.deps);
+  assert.equal(s.desk.comments.length, 1);
+});
+
+test("an Open/Escalated ticket keeps its status; tag spacing is tolerated", async () => {
+  const s = setup({}, { tickets: [{ id: "901", number: "42346", status: "Escalated" }] });
+  await receiveOdooTicket(body({ _id: 17, name: "Re: x [##42346##]" }), s.deps);
+  assert.deepEqual([s.desk.comments.length, s.desk.statuses.length], [1, 0]);
+});
+
+test("an unknown number, or a Best Buy thread, opens a new ticket instead", async () => {
+  const s = setup({}, { tickets: [{ id: "bb:77", number: "55555", status: "Open" }] });
+  const a = await receiveOdooTicket(body({ _id: 18, name: "RE: [## 99999 ##]" }), s.deps);
+  const b = await receiveOdooTicket(body({ _id: 19, name: "RE: [## 55555 ##]" }), s.deps);
+  assert.deepEqual([a.action, b.action, s.desk.comments.length], ["created", "created", 0]);
+});
+
+test("a ticket that cannot be joined becomes a new one; a Zoho login failure fails and frees the id", async () => {
+  const s = setup({ failComment: new Error("Zoho Desk error: not found") }, { tickets: [{ id: "902", number: "42347", status: "Closed" }] });
+  const [r] = await silent(() => receiveOdooTicket(body({ _id: 20, name: "RE: [## 42347 ##]" }), s.deps));
+  assert.equal(r.action, "created");
+  const s2 = setup({ failComment: Object.assign(new Error("Zoho Desk error: INVALID_OAUTH"), { auth: true }) }, { tickets: [{ id: "903", number: "42348", status: "Closed" }] });
+  await assert.rejects(() => receiveOdooTicket(body({ _id: 21, name: "RE: [## 42348 ##]" }), s2.deps), /INVALID_OAUTH/);
+  assert.deepEqual([s2.desk.created.length, s2.db.tables.odoo_inbound.length], [0, 0]);
+});
+
+test("a failed creation frees the id, and sending it again works", async () => {
+  const s = setup({ failCreate: 1 });
+  await assert.rejects(() => receiveOdooTicket(body(), s.deps), /boom/);
+  assert.equal(s.db.tables.odoo_inbound.length, 0);
+  assert.equal((await receiveOdooTicket(body(), s.deps)).action, "created");
+});
+
+test("a 20-second-old claim is left alone; a 5-minute-old one is taken over, by one caller only", async () => {
+  const old = new Date(Date.now() - 5 * 60_000).toISOString(), fresh = new Date(Date.now() - 20_000).toISOString();
+  const s = setup({}, { odoo_inbound: [{ odoo_ticket_id: 15, care_ticket_id: null, received_at: old }, { odoo_ticket_id: 30, care_ticket_id: null, received_at: fresh }] });
+  assert.equal((await receiveOdooTicket(body({ _id: 30 }), s.deps)).action, "in progress");
+  const rs = await Promise.all([receiveOdooTicket(body(), s.deps), receiveOdooTicket(body(), s.deps)]);
+  assert.deepEqual(rs.map((r) => r.action).sort(), ["created", "in progress"]);
+  assert.equal(s.desk.created.length, 1);
+});
+
+test("empty (false) fields, every team shape and bad payloads (400) are handled", async () => {
+  assert.equal(parseOdooTicket(body({ team_id: 1 })).team, "1");
+  assert.equal(parseOdooTicket(body({ team_id: { id: 1, name: "Customer Care US" } })).team, "Customer Care US");
+  assert.equal(parseOdooTicket(body({ team_id: { id: 4 } })).team, "4");
+  assert.equal(parseOdooTicket(body({ team_id: false })).team, "");
+  const p = parseOdooTicket(body({ _id: "22", name: false, partner_name: false, partner_email: false, description: false, team_id: false }));
+  assert.deepEqual(p, { odooId: 22, subject: "Odoo ticket #15", name: "", email: "", html: "", team: "" });
+  assert.equal(parseOdooTicket(body({ name: "x".repeat(400) })).subject.length, 255);
+  for (const b of [{}, null, body({ _id: 0 }), body({ _id: "abc" }), body({ _id: 1.5 }), body({ _model: "res.partner" })]) {
+    assert.throws(() => parseOdooTicket(b), (e) => e.status === 400);
+  }
+  const s = setup();
+  await receiveOdooTicket(body({ name: false, partner_name: false, partner_email: false, description: false, team_id: 3 }), s.deps);
+  assert.deepEqual(s.desk.created[0], { subject: "Odoo ticket #15", description: "", email: undefined, name: undefined, channel: "Email" });
+});
+
+test("an oversized body falls back to clipped text; a pasted base64 image is dropped", async () => {
+  const s = setup();
+  await receiveOdooTicket(body({ description: `<div>${"<p>line of text</p>".repeat(8000)}</div>` }), s.deps); // ~152k of markup
+  const d = s.desk.created[0].description;
+  assert.ok(d.length < 140_000 && !d.includes("<p>") && d.includes("<br>") && d.includes("[cut here: the whole message is in Odoo ticket #15]"));
+  const s2 = setup();
+  await receiveOdooTicket(body({ description: `<p>hi</p><img src="data:image/png;base64,${"A".repeat(300_000)}">` }), s2.deps);
+  assert.equal(s2.desk.created[0].description, "<p>hi</p>");
+});
+
+test("without supabase/odoo.sql it says so and creates nothing", async () => {
+  const db = fakeDb();
+  delete db.tables.odoo_inbound;
+  const desk = fakeDesk();
+  await assert.rejects(() => receiveOdooTicket(body(), { db, desk, mirror: async () => {}, source: null }), /run supabase\/odoo\.sql/);
+  assert.equal(desk.created.length, 0);
+});
+
+// ── reading the ticket back from Odoo ────────────────────────
+test("an email's webhook comes empty: the text is what Odoo saved a moment later", async () => {
+  // the first two questions find nothing (not saved yet), the third finds it
+  const s = setup({}, undefined, fakeOdoo({ record: saved(), afterAsks: 2 }));
+  const r = await receiveOdooTicket(body({ description: false, partner_name: '"Jane Doe" <Jane@Example.com>' }), s.deps);
+  assert.equal(r.action, "created");
+  assert.deepEqual(s.pauses, [1500, 1500]); // asked at once, then after each pause, and stopped as soon as it was there
+  const c = s.desk.created[0];
+  assert.equal(c.description, "<p>The sink arrived <b>dented</b>.</p>");
+  assert.deepEqual([c.name, c.email, c.subject], ["Jane Doe", "jane@example.com", "Sink arrived damaged"]);
+});
+
+test("a ticket sent by hand is already saved: no waiting", async () => {
+  const s = setup({}, undefined, fakeOdoo({ record: saved() }));
+  await receiveOdooTicket(body(), s.deps);
+  assert.deepEqual([s.pauses.length, s.odoo.asks], [0, 1]);
+  assert.equal(s.desk.created[0].description, "<p>The sink arrived <b>dented</b>.</p>"); // Odoo's, not the webhook's
+});
+
+test("Odoo never saves it: after every wait the ticket is opened from the webhook, not lost", async () => {
+  const s = setup({}, undefined, fakeOdoo({ record: null }));
+  const [r, said] = await silent(() => receiveOdooTicket(body(), s.deps));
+  assert.equal(r.action, "created");
+  assert.deepEqual(s.pauses, [1500, 1500, 2000, 3000]);
+  assert.equal(s.desk.created[0].description, "<p>Hello <b>team</b></p>");
+  assert.equal(s.odoo.fileAsks, 0); // a ticket that was never saved has no files to ask for
+  assert.match(said.join(" "), /had not saved it after 8 s/);
+});
+
+test("Odoo cannot be read: the webhook's fields are used at once", async () => {
+  const s = setup({}, undefined, fakeOdoo({ fail: new Error("Odoo did not answer (timed out)") }));
+  const [r, said] = await silent(() => receiveOdooTicket(body(), s.deps));
+  assert.deepEqual([r.action, s.pauses.length, s.desk.created[0].description], ["created", 0, "<p>Hello <b>team</b></p>"]);
+  assert.match(said.join(" "), /could not be read back/);
+});
+
+test("the email's files are copied onto the new ticket, after the ledger says it exists", async () => {
+  const s = setup({ failFile: "invoice.pdf" }, undefined, fakeOdoo({ record: saved(), files: [photo, invoice, { ...photo, name: "box.jpg" }], skipped: ["video.mov"] }));
+  let ledgerWhenCopying = null;
+  const add = s.desk.addTicketAttachment;
+  s.desk.addTicketAttachment = async (...a) => { ledgerWhenCopying ??= s.db.tables.odoo_inbound[0].care_ticket_id; return add(...a); };
+  const [r, said] = await silent(() => receiveOdooTicket(body({ description: false }), s.deps));
+  assert.deepEqual(r, { careTicketId: "Z1", number: "50001", action: "created" });
+  assert.equal(ledgerWhenCopying, "Z1");
+  // one file failing costs that file only
+  assert.deepEqual(s.desk.attached, [{ id: "Z1", name: "dent.jpg", bytes: 10, mime: "image/jpeg" }, { id: "Z1", name: "box.jpg", bytes: 10, mime: "image/jpeg" }]);
+  assert.match(said.join(" "), /1 file\(s\) left in Odoo/);
+  assert.match(said.join(" "), /a file was not copied to #50001/);
+});
+
+test("files that cannot be read from Odoo cost the files, not the ticket", async () => {
+  const s = setup({}, undefined, fakeOdoo({ record: saved(), failFiles: new Error("Odoo error: boom") }));
+  const [r] = await silent(() => receiveOdooTicket(body(), s.deps));
+  assert.deepEqual([r.action, s.desk.attached.length, s.db.tables.odoo_inbound[0].care_ticket_id], ["created", 0, "Z1"]);
+});
+
+test("a reply's text is read from Odoo too, and its files go on the note", async () => {
+  const record = saved({ id: 16, name: "RE: Your sink [## 42345 ##]", description: "<div>Still leaking, photo attached</div>" });
+  const s = setup({}, { tickets: [{ id: "900", number: "42345", status: "Open" }] }, fakeOdoo({ record, afterAsks: 1, files: [photo] }));
+  const r = await receiveOdooTicket(body({ _id: 16, name: "RE: Your sink [## 42345 ##]", description: false }), s.deps);
+  assert.equal(r.action, "reply");
+  assert.deepEqual(s.desk.uploaded, [{ id: "900", name: "dent.jpg" }]);
+  assert.deepEqual(s.desk.comments[0], { id: "900", content: "Customer reply by email (Odoo ticket #16) — Jane Doe <jane@example.com>:\n\nStill leaking, photo attached", attachmentIds: ["U1"] });
+  assert.equal(s.desk.attached.length, 0); // on the note, not a second time on the ticket
+});
