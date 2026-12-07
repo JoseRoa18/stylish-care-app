@@ -147,7 +147,8 @@ async function whole(told, { source, pause }) {
       console.error(`[odoo] ticket ${told.odooId}: could not be read back from Odoo (${e.message}), using what the webhook sent`);
       return told;
     }
-    if (record) return { ...parseOdooTicket({ ...record, _id: told.odooId }), saved: true };
+    // byHand: no email opened it, so one of the team made it, in Care or in Odoo
+    if (record) return { ...parseOdooTicket({ ...record, _id: told.odooId }), saved: true, byHand: record.opened_by_email === false };
   }
   const waited = WAITS.reduce((a, b) => a + b, 0) / 1000;
   console.error(`[odoo] ticket ${told.odooId}: Odoo had not saved it after ${waited} s, using what the webhook sent`);
@@ -228,22 +229,33 @@ async function noteOn(ticket, t, files, { db, desk, heading, reopen = true }) {
 // is listed like any ticket, closed under a status of its own, and labelled
 // as automated mail so it stays out of the dashboard's numbers and is sent no
 // survey. Giving it any other status puts it back.
+//
+// A ticket no email opened was made by one of the team — from Care's own "New
+// ticket" form or the website chat (odoo-desk.js, createOdooTicket), or by
+// hand in Odoo. It is not screened, and it is listed as a call, which is what
+// a ticket made by hand has always been here. Care's form stores the row
+// itself, with the channel the agent chose, at the same moment Odoo's webhook
+// arrives here: so for such a ticket this only adds the row when there is
+// none, and never writes over it.
 async function keepTicket(t, { home, mirror, screen }) {
   if (!home || !t.saved) return null;
+  const byHand = t.byHand === true;
   let ticket;
   try {
-    ticket = await home.ticket(careId(t.odooId));
+    ticket = await home.ticket(careId(t.odooId), byHand ? { channel: "Phone" } : undefined);
   } catch (e) {
     console.error(`[odoo] ticket ${t.odooId}: could not be read for Care's list (${e.message}), opening it in Zoho`);
     return null;
   }
   if (!ticket) return null;
   let junk = null;
-  try {
-    const verdict = await screen({ subject: t.subject, name: t.name, email: t.email, text: zoho.htmlToText(t.html) });
-    if (verdict?.spam === true) junk = verdict;
-  } catch (e) {
-    console.error(`[odoo] ticket ${t.odooId}: could not be screened for junk (${e.message}), left for an agent`);
+  if (!byHand) {
+    try {
+      const verdict = await screen({ subject: t.subject, name: t.name, email: t.email, text: zoho.htmlToText(t.html) });
+      if (verdict?.spam === true) junk = verdict;
+    } catch (e) {
+      console.error(`[odoo] ticket ${t.odooId}: could not be screened for junk (${e.message}), left for an agent`);
+    }
   }
   const extra = { odoo_ticket_id: t.odooId };
   if (junk) {
@@ -253,7 +265,7 @@ async function keepTicket(t, { home, mirror, screen }) {
   }
   // not caught: a ticket missing from the list is a ticket nobody sees. The
   // claim is given back instead, and odoo-sync.js takes the ticket in again.
-  await mirror([ticket], extra);
+  await mirror([ticket], extra, byHand ? { onlyNew: true } : undefined);
   if (junk) {
     console.log(`[odoo] ticket ${t.odooId}: filed as junk (${junk.reason})`);
     // Odoo's own stage should say so too; Care's list already does

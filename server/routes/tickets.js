@@ -20,6 +20,7 @@ import {
   mergeTickets,
   getTicketPhone,
   createTicket,
+  ticketRowExtra,
   zohoConfigured,
 } from "../desk.js";
 import { upsertTickets } from "../tickets-sync.js";
@@ -121,7 +122,7 @@ router.post("/create", async (req, res) => {
     if (!subject?.trim()) return res.status(400).json({ error: "Missing subject" });
     const ticket = await createTicket({ subject, description, email, name, phone, channel });
     // show up in the inbox list immediately (don't wait for the next sync)
-    try { await upsertTickets([ticket]); } catch { /* next sync adds it */ }
+    try { await upsertTickets([ticket], ticketRowExtra(ticket)); } catch { /* next sync adds it */ }
 
     let emailed = false;
     if (sendEmail && email?.trim() && description?.trim()) {

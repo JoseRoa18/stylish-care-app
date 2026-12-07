@@ -434,3 +434,34 @@ test("when the Zoho copy is not in Care's list, the later email is a ticket of i
   assert.equal(s.db.tables.odoo_inbound[0].care_ticket_id, "Z1");
   assert.match(said.join(" "), /1 file\(s\) of a later email left in Odoo/);
 });
+
+// ── with ODOO_DESK on: a ticket no email opened ──────────────
+test("kept in Odoo: a ticket one of the team made is not screened, is listed as a call, and never written over", async () => {
+  const s = setup({}, undefined, fakeOdoo({ record: saved({ opened_by_email: false }) }));
+  const home = withStatus(odooHome());
+  const known = [];
+  const ticket = home.ticket.bind(home);
+  home.ticket = async (id, k) => { known.push(k); return { ...(await ticket(id)), channel: k?.channel || "Email" }; };
+  let asked = 0;
+  const modes = [];
+  const mirror = async (tickets, extra, mode) => { modes.push(mode); return s.deps.mirror(tickets, extra); };
+  const r = await receiveOdooTicket(body(), { ...s.deps, mirror, home, screen: async () => { asked++; return { spam: true, reason: "would have been junk" }; } });
+  assert.deepEqual(r, { careTicketId: "odoo:15", number: "15", action: "created" });
+  assert.equal(asked, 0, "what the team writes down is not junk");
+  assert.deepEqual(known, [{ channel: "Phone" }]);
+  assert.deepEqual([s.mirrored[0].tickets[0].status, s.mirrored[0].tickets[0].channel, s.mirrored[0].extra, home.statuses.length], ["Open", "Phone", { odoo_ticket_id: 15 }, 0]);
+  // Care's own form stores the row too, with the channel the agent chose: this one only fills a gap
+  assert.deepEqual(modes, [{ onlyNew: true }]);
+});
+
+test("kept in Odoo: a ticket an email opened is screened and written as before", async () => {
+  for (const flag of [true, undefined]) {
+    const s = setup({}, undefined, fakeOdoo({ record: saved(flag === undefined ? {} : { opened_by_email: flag }) }));
+    const home = withStatus(odooHome());
+    let asked = 0;
+    const modes = [];
+    const mirror = async (tickets, extra, mode) => { modes.push(mode); return s.deps.mirror(tickets, extra); };
+    await receiveOdooTicket(body(), { ...s.deps, mirror, home, screen: async () => { asked++; return { spam: false, reason: "a customer" }; } });
+    assert.deepEqual([asked, modes], [1, [undefined]], String(flag));
+  }
+});

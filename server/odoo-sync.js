@@ -195,12 +195,12 @@ export async function adoptMissed({ db = supabase, od = odooDesk, receive = rece
 export async function reconcileOdoo({ db = supabase, od = odooDesk, upsert = upsertTickets, remove = removeTicketRow } = {}) {
   const rows = [];
   for (let from = 0; ; from += 1000) {
-    const page = check(await db.from("tickets").select("id,status,modified_time,closed_time,customer_response_time").like("id", "odoo:%").not("status", "ilike", "%closed%").range(from, from + 999));
+    const page = check(await db.from("tickets").select("id,status,channel,modified_time,closed_time,customer_response_time").like("id", "odoo:%").not("status", "ilike", "%closed%").range(from, from + 999));
     rows.push(...(page || []));
     if (!page || page.length < 1000) break;
   }
   if (!rows.length) return { active: 0, removed: 0, changed: 0 };
-  const known = new Map(rows.map((r) => [r.id, { status: r.status, modifiedTime: r.modified_time, closedTime: r.closed_time, customerResponseTime: r.customer_response_time }]));
+  const known = new Map(rows.map((r) => [r.id, { status: r.status, channel: r.channel, modifiedTime: r.modified_time, closedTime: r.closed_time, customerResponseTime: r.customer_response_time }]));
   const inOdoo = new Map();
   for (let i = 0; i < rows.length; i += 200) {
     for (const [id, t] of await od.fetchOdooTickets(rows.slice(i, i + 200).map((r) => r.id), known)) inOdoo.set(id, t);

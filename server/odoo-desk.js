@@ -158,7 +158,9 @@ export function toCareTicket(t, stage, known = {}) {
     number: str(t.ticket_ref) || String(t.id),
     subject: str(t.name) || "(no subject)",
     status: statusFor(stage, known.status),
-    channel: "Email",
+    // Odoo keeps no channel. A ticket it opened from an email is "Email"; one
+    // made from Care (a call, the website chat) keeps the channel Care gave it
+    channel: str(known.channel) || "Email",
     customerName: who.name || "Customer",
     customerEmail: who.email,
     createdTime: created,
@@ -216,11 +218,18 @@ export async function odooEmailsAfter(afterId, { limit = 300 } = {}) {
     staff(),
   ]);
   if (!rows.length) return [];
-  // every email on those tickets, oldest first: the first seen of each ticket opened it
-  const all = await odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["message_type", "=", "email"], ["res_id", "in", [...new Set(rows.map((m) => m.res_id))]]]], { fields: ["res_id"], order: "id asc" });
-  const opened = new Map();
-  for (const m of all) if (!opened.has(m.res_id)) opened.set(m.res_id, m.id);
-  return rows.map((m) => ({ id: m.id, ticketId: careId(m.res_id), odooId: m.res_id, time: odooTime(m.create_date), incoming: !team.has(refId(m.author_id)), first: opened.get(m.res_id) === m.id }));
+  const tickets = await odoo("helpdesk.ticket", "search_read", [[["id", "in", [...new Set(rows.map((m) => m.res_id))]], ["active", "in", [true, false]]]], { fields: ["create_date"] });
+  const made = new Map(tickets.map((t) => [t.id, t.create_date]));
+  return rows.map((m) => ({ id: m.id, ticketId: careId(m.res_id), odooId: m.res_id, time: odooTime(m.create_date), incoming: !team.has(refId(m.author_id)), first: cameWith(made.get(m.res_id), m.create_date) }));
+}
+
+// Odoo opens a ticket and files the email that opened it in one go, so the two
+// carry the same time. An email filed at any other moment came in on a ticket
+// that was already there — the only kind there is on a ticket made by hand.
+function cameWith(ticketCreated, messageCreated) {
+  const a = Date.parse(odooTime(ticketCreated) || "");
+  const b = Date.parse(odooTime(messageCreated) || "");
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 2000;
 }
 
 /**
@@ -303,7 +312,7 @@ export function toCareMessage(m, ctx) {
   };
 }
 
-const MESSAGE_FIELDS = ["date", "message_type", "subtype_id", "author_id", "email_from", "body", "attachment_ids", "partner_ids", "is_internal"];
+const MESSAGE_FIELDS = ["date", "create_date", "message_type", "subtype_id", "author_id", "email_from", "body", "attachment_ids", "partner_ids", "is_internal"];
 // what is said on a ticket; "notification" is Odoo's own log of field changes
 const SPOKEN = ["email", "comment", "email_outgoing", "auto_comment"];
 
@@ -311,7 +320,10 @@ const SPOKEN = ["email", "comment", "email_outgoing", "auto_comment"];
 // customer-facing messages and the team's notes.
 async function readThread(id) {
   const ticketId = odooId(id);
-  const rows = await odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["res_id", "=", ticketId], ["message_type", "in", SPOKEN]]], { fields: MESSAGE_FIELDS, order: "id asc" });
+  const [rows, made] = await Promise.all([
+    odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["res_id", "=", ticketId], ["message_type", "in", SPOKEN]]], { fields: MESSAGE_FIELDS, order: "id asc" }),
+    odoo("helpdesk.ticket", "search_read", [[["id", "=", ticketId], ["active", "in", [true, false]]]], { fields: ["description", "create_date", "partner_name", "partner_email"], limit: 1 }),
+  ]);
   const fileIds = [...new Set(rows.flatMap((m) => m.attachment_ids || []))];
   const outgoing = rows.filter((m) => m.message_type !== "email");
   const partnerIds = [...new Set(outgoing.flatMap((m) => m.partner_ids || []))];
@@ -333,6 +345,26 @@ async function readThread(id) {
     const one = toCareMessage(m, ctx);
     if (one.note) notes.push(one.note);
     else messages.push(one.message);
+  }
+  // A ticket made by hand has no email that opened it. What was written when
+  // it was made — the notes of a call, a visitor's chat message — is its
+  // description, and is shown as the first thing said, as Zoho shows it.
+  const t = made[0];
+  const byEmail = rows.some((m) => m.message_type === "email" && cameWith(t?.create_date, m.create_date));
+  if (t && !byEmail && htmlToText(t.description)) {
+    const who = customerOf(t.partner_name, t.partner_email);
+    messages.unshift({
+      id: `opening-${ticketId}`,
+      direction: "in",
+      from: who.email ? `${who.name} <${who.email}>` : who.name,
+      to: "",
+      cc: "",
+      author: who.name || "Customer",
+      createdTime: odooTime(t.create_date),
+      text: htmlToText(t.description),
+      html: bodyHtml(t.description),
+      attachments: [],
+    });
   }
   return { messages, notes };
 }
@@ -385,15 +417,15 @@ export async function readOdooRecord(odooTicketId) {
   const rows = await odoo(
     "helpdesk.ticket", "search_read",
     [[["id", "=", Number(odooTicketId)], ["active", "in", [true, false]]]],
-    { fields: ["name", "ticket_ref", "partner_name", "partner_email", "description", "team_id"], limit: 1 }
+    { fields: ["name", "ticket_ref", "partner_name", "partner_email", "description", "team_id", "create_date"], limit: 1 }
   );
   if (!rows.length) return null;
   const t = rows[0];
-  if (!htmlToText(t.description)) {
-    // no description: the first email on it is what the customer wrote
-    const first = await odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["res_id", "=", t.id], ["message_type", "=", "email"]]], { fields: ["body"], order: "id asc", limit: 1 });
-    if (first[0]?.body) t.description = first[0].body;
-  }
+  const first = await odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["res_id", "=", t.id], ["message_type", "=", "email"]]], { fields: ["body", "create_date"], order: "id asc", limit: 1 });
+  // false for a ticket somebody made by hand, in Care or in Odoo: no email opened it
+  t.opened_by_email = Boolean(first[0]) && cameWith(t.create_date, first[0].create_date);
+  // no description: the first email on it is what the customer wrote
+  if (!htmlToText(t.description) && first[0]?.body) t.description = first[0].body;
   return t;
 }
 
@@ -456,6 +488,48 @@ export function textToHtml(text) {
   if (!t) return "";
   return t.split(/\n{2,}/).map((p) => `<p>${escapeHtml(p).replace(/\n/g, "<br>")}</p>`).join("");
 }
+
+/**
+ * A ticket made from Care itself — the "New ticket" form, the website chat —
+ * opened in Odoo: what zoho.createTicket does in Zoho, and it gives back the
+ * same shape. It goes to the team that has an address of its own, because
+ * that address is what a reply to the customer is sent from. `channel` is
+ * Care's alone (Odoo keeps none): it comes back on the ticket for the caller
+ * to store on the row.
+ *
+ * Odoo announces this ticket to Care like any other (its webhook). odoo.js
+ * knows one that no email opened, and neither screens it for junk nor writes
+ * over the row the caller makes.
+ */
+export async function createOdooTicket({ subject, description, email, name, phone, channel = "Phone" }) {
+  if (!str(subject)) throw Object.assign(new Error("Missing subject"), { status: 400 });
+  const all = [...(await teams()).values()].sort((a, b) => a.id - b.id);
+  const team = all.find((t) => t.address) || all[0];
+  if (!team) throw Object.assign(new Error("Odoo has no helpdesk team to put the ticket in"), { status: 502 });
+  const address = addressesIn(email)[0] || "";
+  const values = {
+    name: str(subject).slice(0, 255),
+    team_id: team.id,
+    // Odoo makes the customer's contact from these two, as it does for an email
+    partner_name: str(name) || (address ? address.split("@")[0] : "Customer"),
+    description: textToHtml(description),
+  };
+  if (address) values.partner_email = address;
+  if (str(phone)) values.partner_phone = str(phone);
+  const id = await odoo("helpdesk.ticket", "create", [values]);
+  const known = { channel: str(channel) || "Phone" };
+  const ticket = await fetchOdooTicket(careId(id), known).catch(() => null);
+  // made, whatever reading it back says: never a second ticket for one request
+  return ticket || {
+    id: careId(id), number: String(id), subject: values.name, status: "Open", channel: known.channel,
+    customerName: values.partner_name, customerEmail: address, createdTime: new Date().toISOString(),
+    modifiedTime: new Date().toISOString(), closedTime: null, customerResponseTime: new Date().toISOString(),
+    webUrl: `${ODOO_BASE}/web#id=${id}&model=helpdesk.ticket&view_type=form`,
+  };
+}
+
+/** Odoo's own number of a ticket Care lists as "odoo:<n>". */
+export const odooNumber = (id) => odooId(id);
 
 // "a@x.com, Bea <b@y.com>; a@x.com" → the addresses in it, once each
 function addressesIn(v) {

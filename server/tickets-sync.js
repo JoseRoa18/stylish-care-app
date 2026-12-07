@@ -54,7 +54,9 @@ export function rowToTicket(r) {
 // `extra` is columns Zoho knows nothing about, set on every row given (the
 // Odoo id of a ticket that came from there). A later sync leaves them alone:
 // it only writes the columns of toRow.
-export async function upsertTickets(tickets, extra) {
+// `onlyNew` adds the tickets that have no row yet and leaves the others as
+// they are, for a caller that must not write over what another has stored.
+export async function upsertTickets(tickets, extra, { onlyNew = false } = {}) {
   if (!tickets.length) return 0;
   const byId = new Map();
   for (const t of tickets) byId.set(t.id, t);
@@ -62,7 +64,7 @@ export async function upsertTickets(tickets, extra) {
   for (let i = 0; i < rows.length; i += 200) {
     const { error } = await supabase
       .from("tickets")
-      .upsert(rows.slice(i, i + 200), { onConflict: "id" });
+      .upsert(rows.slice(i, i + 200), { onConflict: "id", ignoreDuplicates: onlyNew });
     if (error) throw new Error(error.message);
   }
   return rows.length;

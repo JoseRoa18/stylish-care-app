@@ -3,12 +3,14 @@
 // it. A ticket whose id is "odoo:<n>" lives in Odoo Helpdesk (odoo-desk.js);
 // every other one is a Zoho Desk ticket (zoho.js), handled exactly as before.
 //
-// Odoo is taking over from Zoho a piece at a time. A ticket there can be read,
-// answered, noted, renamed, moved between statuses and put away; folding two
-// into one cannot be done yet, and says so instead of handing an Odoo id to Zoho.
+// Odoo is taking over from Zoho a piece at a time. A ticket there can be made,
+// read, answered, noted, renamed, moved between statuses and put away; folding
+// two into one cannot be done yet, and says so instead of handing an Odoo id
+// to Zoho.
 
 import * as zoho from "./zoho.js";
 import * as od from "./odoo-desk.js";
+import { odooIsDesk } from "./odoo-rpc.js";
 
 const either = (inZoho, inOdoo) => (id, ...rest) => (od.isOdooId(id) ? inOdoo(id, ...rest) : inZoho(id, ...rest));
 
@@ -44,5 +46,17 @@ export function mergeTickets(primaryId, secondaryIds) {
   return zoho.mergeTickets(primaryId, secondaryIds);
 }
 
+// ── a new ticket ─────────────────────────────────────────────
+// Made from Care itself: the "New ticket" form, the website chat. It is opened
+// where new tickets are kept — in Odoo with ODOO_DESK on, in Zoho otherwise —
+// and comes back in the same shape from both.
+export function createTicket(ticket) {
+  return odooIsDesk() ? od.createOdooTicket(ticket) : zoho.createTicket(ticket);
+}
+
+// What the ticket's row needs besides the ticket itself: for one that lives in
+// Odoo, Odoo's own number (how the rest of Care knows the two are the same).
+export const ticketRowExtra = (ticket) => (od.isOdooId(ticket?.id) ? { odoo_ticket_id: od.odooNumber(ticket.id) } : undefined);
+
 // ── not about one existing ticket: still Zoho's ──────────────
-export { listTickets, createTicket, openInlineImage, zohoConfigured } from "./zoho.js";
+export { listTickets, openInlineImage, zohoConfigured } from "./zoho.js";

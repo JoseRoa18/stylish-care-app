@@ -14,7 +14,9 @@ import cors from "cors";
 import ticketsRouter from "./routes/tickets.js";
 import kbRouter from "./routes/kb.js";
 import translateRouter from "./routes/translate.js";
-import { zohoConfigured, searchTicketsContent, createTicket, addTicketComment } from "./zoho.js";
+import { zohoConfigured, searchTicketsContent } from "./zoho.js";
+// a ticket made here, or noted, goes to whichever system keeps it (desk.js)
+import { createTicket, addTicketComment, ticketRowExtra } from "./desk.js";
 import { upsertTickets } from "./tickets-sync.js";
 import { listManuals, dropboxConfigured } from "./dropbox.js";
 import { sourceCounts } from "./kb.js";
@@ -283,7 +285,7 @@ export function createApp() {
   // ── Wix Inbox → app (via a Wix Automation "send HTTP request") ────
   // PUBLIC, token-protected. Configure a Wix Automation: trigger "visitor
   // sends an Inbox message" → action "Send HTTP request" POSTing
-  // { name, email, message } here. First message opens a Zoho ticket
+  // { name, email, message } here. First message opens a ticket
   // (channel Chat); follow-ups within 24h are appended to that ticket as
   // internal notes (they show inline in the app's thread).
   app.post("/api/wix/inbox-webhook", async (req, res) => {
@@ -344,7 +346,7 @@ export function createApp() {
           name: name || "Website visitor",
           channel: "Chat",
         });
-        try { await upsertTickets([ticket]); } catch { /* next sync adds it */ }
+        try { await upsertTickets([ticket], ticketRowExtra(ticket)); } catch { /* next sync adds it */ }
         res.json({ ok: true, created: ticket.number });
       }
     } catch (err) {
