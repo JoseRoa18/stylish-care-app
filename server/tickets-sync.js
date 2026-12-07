@@ -213,6 +213,7 @@ export async function reconcileFull({ onPage } = {}) {
 // team spams/trashes/merges inside Zoho disappear here too.
 let _lastSync = 0;
 let _lastReconcile = 0;
+const ODOO_SYNC_WAIT_MS = 10_000;
 export async function maybeSync(minMs = 120000) {
   if (Date.now() - _lastSync < minMs) return;
   _lastSync = Date.now();
@@ -228,11 +229,18 @@ export async function maybeSync(minMs = 120000) {
   } catch {
     /* Best Buy unreachable (e.g. IP not allowlisted) — inbox still works */
   }
-  // tickets kept in Odoo: customers' answers, tickets its webhook missed, and
-  // what was closed or archived there (odoo-sync.js). Off until ODOO_DESK is on.
+  // what Odoo does not tell Care (odoo-sync.js): an email that came in on a
+  // ticket it already had, a ticket its webhook missed, and what was closed or
+  // archived there. The inbox does not wait long on a slow Odoo: what is left
+  // carries on behind it, and every step can be picked up again by the next.
   try {
-    const { odooIsDesk } = await import("./odoo-rpc.js");
-    if (odooIsDesk()) await (await import("./odoo-sync.js")).syncOdoo();
+    const { odooConfigured } = await import("./odoo-rpc.js");
+    if (odooConfigured()) {
+      const { syncOdoo } = await import("./odoo-sync.js");
+      let timer;
+      const patience = new Promise((done) => { timer = setTimeout(done, ODOO_SYNC_WAIT_MS); });
+      try { await Promise.race([syncOdoo(), patience]); } finally { clearTimeout(timer); }
+    }
   } catch {
     /* Odoo unreachable — the list still shows what it has */
   }

@@ -205,15 +205,45 @@ export async function fetchOdooTickets(ids, known = new Map()) {
 // ── what happened in Odoo since Care last looked (odoo-sync.js) ──
 /**
  * The emails that reached tickets after message `afterId`, oldest first:
- * { id, ticketId (Care's), time (when Odoo got it), incoming }. An email from
- * one of the team's own logins is not the customer's.
+ * { id, ticketId (Care's), odooId (Odoo's), time (when Odoo got it), incoming,
+ * first }. An email from one of the team's own logins is not the customer's.
+ * `first` is the email a ticket was opened with — the one its webhook already
+ * told Care about; any other came in on a ticket Odoo already had.
  */
 export async function odooEmailsAfter(afterId, { limit = 300 } = {}) {
   const [rows, team] = await Promise.all([
     odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["message_type", "=", "email"], ["id", ">", Number(afterId) || 0]]], { fields: ["res_id", "create_date", "author_id"], order: "id asc", limit }),
     staff(),
   ]);
-  return rows.map((m) => ({ id: m.id, ticketId: careId(m.res_id), time: odooTime(m.create_date), incoming: !team.has(refId(m.author_id)) }));
+  if (!rows.length) return [];
+  // every email on those tickets, oldest first: the first seen of each ticket opened it
+  const all = await odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["message_type", "=", "email"], ["res_id", "in", [...new Set(rows.map((m) => m.res_id))]]]], { fields: ["res_id"], order: "id asc" });
+  const opened = new Map();
+  for (const m of all) if (!opened.has(m.res_id)) opened.set(m.res_id, m.id);
+  return rows.map((m) => ({ id: m.id, ticketId: careId(m.res_id), odooId: m.res_id, time: odooTime(m.create_date), incoming: !team.has(refId(m.author_id)), first: opened.get(m.res_id) === m.id }));
+}
+
+/**
+ * One email a ticket received, whole: who wrote it, what it says and the
+ * files it brought (smallest first; one over `maxBytes`, or past `maxFiles`,
+ * is named in `skipped` instead). Null when Odoo has no such email.
+ */
+export async function readOdooEmail(messageId, { maxFiles = 15, maxBytes = 20_000_000 } = {}) {
+  const rows = await odoo("mail.message", "search_read", [[["id", "=", Number(messageId)], ["model", "=", "helpdesk.ticket"], ["message_type", "=", "email"]]], { fields: ["res_id", "create_date", "subject", "email_from", "body", "attachment_ids"], limit: 1 });
+  const m = rows[0];
+  if (!m) return null;
+  const ids = m.attachment_ids || [];
+  // only files that are on this ticket (readFile checks again, one by one)
+  const listed = ids.length ? await odoo("ir.attachment", "search_read", [[["id", "in", ids], ["res_model", "=", "helpdesk.ticket"], ["res_id", "=", m.res_id]]], { fields: ["name", "file_size"] }) : [];
+  const files = [];
+  const skipped = [];
+  for (const a of listed.sort((x, y) => (Number(x.file_size) || 0) - (Number(y.file_size) || 0))) {
+    if (files.length >= maxFiles || (Number(a.file_size) || 0) > maxBytes) { skipped.push(a.name || "attachment"); continue; }
+    const file = await readFile(careId(m.res_id), a.id);
+    files.push({ name: file.name || a.name || "attachment", mime: file.mime, buffer: Buffer.from(file.base64, "base64") });
+  }
+  const from = customerOf("", m.email_from);
+  return { id: m.id, odooId: m.res_id, subject: str(m.subject), name: from.name, email: from.email, html: str(m.body), time: odooTime(m.create_date), files, skipped };
 }
 
 /** The id of the newest thing written on any ticket: where "after this" starts. */

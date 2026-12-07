@@ -6,8 +6,12 @@
 //
 // With ODOO_DESK on, a new ticket is not copied to Zoho at all: it stays in
 // Odoo, and Care lists it under the id "odoo:<n>" and reads and answers it
-// there (desk.js). What the customer writes on it afterwards never comes
-// through here — Odoo only announces NEW tickets — so odoo-sync.js asks for it.
+// there (desk.js).
+//
+// Either way, what comes in later on a ticket Odoo already has is never
+// announced — the webhook is for NEW tickets only — so odoo-sync.js asks Odoo
+// for it. For a ticket kept in Odoo that is enough; for one opened in Zoho the
+// email is handed to receiveOdooEmail, below, which adds it to that ticket.
 //
 // What Odoo's webhook action is like decides most of this file (Odoo 18,
 // base/models/ir_actions.py, _run_action_webhook):
@@ -178,33 +182,40 @@ async function joinTicket(t, { db, desk, source }) {
   if (error) throw new Error(error.message);
   const ticket = data?.[0];
   if (!ticket || /^[a-z]+:/i.test(ticket.id)) return null; // not a Zoho ticket ("bb:" threads)
-  const who = [t.name, t.email && `<${t.email}>`].filter(Boolean).join(" ") || "customer";
-  const text = zoho.htmlToText(t.html).slice(0, MAX_NOTE) || "(empty message)";
-  // the files the reply brought go on the note itself
-  const attachmentIds = [];
-  for (const f of await filesOf(t, source)) {
-    try {
-      attachmentIds.push((await desk.uploadTicketAttachment(ticket.id, { buffer: f.buffer, filename: f.name, mime: f.mime })).id);
-    } catch (e) {
-      console.error(`[odoo] ticket ${t.odooId}: a file was not copied to #${number} (${e.message})`);
-    }
-  }
   try {
-    await desk.addTicketComment(ticket.id, `Customer reply by email (Odoo ticket #${t.odooId}) — ${who}:\n\n${text}`, attachmentIds.length ? attachmentIds : undefined);
+    await noteOn(ticket, t, await filesOf(t, source), { db, desk, heading: "Customer reply by email" });
   } catch (e) {
     if (e.auth) throw e;
     console.error(`[odoo] ticket ${t.odooId}: could not join #${number} (${e.message}), opening a new one`);
     return null;
   }
-  if (!/^(open|escalated)$/i.test(ticket.status || "")) {
+  return { careTicketId: ticket.id, number: ticket.number, action: "reply" };
+}
+
+// The message as an internal note on a Zoho ticket, the files it brought on
+// the note itself, and the ticket put back in front of the team. Throws when
+// the note cannot be added; a file that will not copy, or a ticket that will
+// not reopen, only says so.
+async function noteOn(ticket, t, files, { db, desk, heading, reopen = true }) {
+  const who = [t.name, t.email && `<${t.email}>`].filter(Boolean).join(" ") || "customer";
+  const text = zoho.htmlToText(t.html).slice(0, MAX_NOTE) || "(empty message)";
+  const attachmentIds = [];
+  for (const f of files) {
+    try {
+      attachmentIds.push((await desk.uploadTicketAttachment(ticket.id, { buffer: f.buffer, filename: f.name, mime: f.mime })).id);
+    } catch (e) {
+      console.error(`[odoo] ticket ${t.odooId}: a file was not copied to #${ticket.number} (${e.message})`);
+    }
+  }
+  await desk.addTicketComment(ticket.id, `${heading} (Odoo ticket #${t.odooId}) — ${who}:\n\n${text}`, attachmentIds.length ? attachmentIds : undefined);
+  if (reopen && !/^(open|escalated)$/i.test(ticket.status || "")) {
     try {
       await desk.updateTicketStatus(ticket.id, "Open");
       await db.from("tickets").update({ status: "Open", modified_time: new Date().toISOString() }).eq("id", ticket.id);
     } catch (e) {
-      console.error(`[odoo] ticket ${t.odooId}: reply added to #${number} but it was not reopened (${e.message})`);
+      console.error(`[odoo] ticket ${t.odooId}: reply added to #${ticket.number} but it was not reopened (${e.message})`);
     }
   }
-  return { careTicketId: ticket.id, number: ticket.number, action: "reply" };
 }
 
 // The ticket stays in Odoo, where it already is: Care lists it, and reads its
@@ -310,5 +321,53 @@ export async function receiveOdooTicket(payload, { db = supabase, desk = zoho, m
   // copying leaves a ticket short of a file, never a second ticket. A ticket
   // kept in Odoo has its files there already.
   if (done.action === "created" && !isOdooId(done.careTicketId)) await copyFiles(t, done, { desk, source });
+  return done;
+}
+
+// "Automatic reply: …" is a mailbox answering by itself: worth seeing on the
+// ticket, not worth putting the ticket back in front of the team.
+const AUTO_REPLY = /^\s*(automatic reply|auto[- ]?reply|autoreply|out of (the )?office|respuesta autom[aá]tica|r[ée]ponse automatique)\b/i;
+
+/**
+ * An email Odoo filed on a ticket it ALREADY had, when Care's copy of that
+ * ticket is in Zoho (`careTicketId`). Odoo's webhook announces new tickets
+ * only, so nothing tells Care about this one: odoo-sync.js finds it and hands
+ * it over here, read whole (odoo-desk.js, readOdooEmail). It happens when a
+ * customer writes again on their own email instead of answering ours, or
+ * someone copied on it answers everybody.
+ *
+ * It joins the Zoho ticket the way an answer by email does. When that ticket
+ * is not in Care's list — Zoho took the first email for spam, or the ticket
+ * was binned or merged away — the email is opened as a ticket of its own, so
+ * Zoho judges it as it judged the first, and whatever comes later on the same
+ * Odoo ticket follows it there.
+ */
+export async function receiveOdooEmail(mail, careTicketId, { db = supabase, desk = zoho, mirror = upsertTickets } = {}) {
+  const t = {
+    odooId: mail.odooId,
+    subject: (str(mail.subject) || `Odoo ticket #${mail.odooId}`).slice(0, 255),
+    name: str(mail.name),
+    email: str(mail.email),
+    html: str(mail.html),
+  };
+  const files = mail.files || [];
+  if (mail.skipped?.length) console.error(`[odoo] ticket ${t.odooId}: ${mail.skipped.length} file(s) of a later email left in Odoo, too big or too many`);
+  const { data, error } = await db.from("tickets").select("id,number,status").eq("id", careTicketId).limit(1);
+  if (error) throw new Error(error.message);
+  const ticket = data?.[0];
+  if (ticket) {
+    await noteOn(ticket, t, files, { db, desk, heading: "Another email on this conversation", reopen: !AUTO_REPLY.test(t.subject) });
+    return { careTicketId: ticket.id, number: ticket.number, action: "reply" };
+  }
+  const done = await openTicket(t, { desk, mirror });
+  for (const f of files) {
+    try {
+      await desk.addTicketAttachment(done.careTicketId, { buffer: f.buffer, filename: f.name, mime: f.mime });
+    } catch (e) {
+      console.error(`[odoo] ticket ${t.odooId}: a file was not copied to #${done.number} (${e.message})`);
+    }
+  }
+  const moved = await db.from("odoo_inbound").update({ care_ticket_id: done.careTicketId }).eq("odoo_ticket_id", t.odooId);
+  if (moved.error) console.error(`[odoo] ticket ${t.odooId}: its later emails now go to #${done.number}, but that could not be recorded (${moved.error.message})`);
   return done;
 }

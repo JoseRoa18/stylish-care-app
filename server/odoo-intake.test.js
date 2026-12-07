@@ -4,7 +4,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { receiveOdooTicket, parseOdooTicket } from "./odoo.js";
+import { receiveOdooTicket, receiveOdooEmail, parseOdooTicket } from "./odoo.js";
 
 const tick = (ms = 1) => new Promise((r) => setTimeout(r, ms));
 
@@ -388,4 +388,49 @@ test("opened in Zoho, as today, a ticket is not screened here: Zoho decides what
   let asked = 0;
   const r = await receiveOdooTicket(body(), { ...s.deps, screen: async () => { asked++; return { spam: true, reason: "pitch" }; } });
   assert.deepEqual([r.careTicketId, asked], ["Z1", 0]);
+});
+
+// ── an email Odoo filed on a ticket it already had ───────────
+const later = (over = {}) => ({
+  id: 902, odooId: 15, subject: "Re: Sink arrived damaged", name: "Jane Doe", email: "jane@example.com",
+  html: "<p>I forgot the photos, here they are.</p>", time: "2026-12-07T15:58:02.000Z", files: [photo], skipped: [], ...over,
+});
+const twin = (status = "Awaiting Response") => ({ tickets: [{ id: "Z1", number: "50001", status }], odoo_inbound: [{ odoo_ticket_id: 15, care_ticket_id: "Z1", kind: "created" }] });
+
+test("an email that came later on the same Odoo ticket joins its Zoho copy, with its files, and reopens it", async () => {
+  const s = setup({}, twin());
+  const r = await receiveOdooEmail(later(), "Z1", s.deps);
+  assert.deepEqual(r, { careTicketId: "Z1", number: "50001", action: "reply" });
+  assert.deepEqual(s.desk.comments, [{ id: "Z1", content: "Another email on this conversation (Odoo ticket #15) — Jane Doe <jane@example.com>:\n\nI forgot the photos, here they are.", attachmentIds: ["U1"] }]);
+  assert.deepEqual(s.desk.uploaded, [{ id: "Z1", name: "dent.jpg" }]);
+  assert.deepEqual(s.desk.statuses, [{ id: "Z1", status: "Open" }]);
+  assert.equal(s.db.tables.tickets[0].status, "Open");
+  assert.equal(s.desk.created.length, 0, "no second ticket");
+});
+
+test("a mailbox answering by itself is noted on the ticket without putting it back in front of the team", async () => {
+  for (const subject of ["Automatic reply: [EXTERNAL] Re: PO Count", "Out of office: back Monday", "Respuesta automática: Re: pedido"]) {
+    const s = setup({}, twin());
+    await receiveOdooEmail(later({ subject, files: [] }), "Z1", s.deps);
+    assert.deepEqual([s.desk.comments.length, s.desk.statuses.length, s.db.tables.tickets[0].status], [1, 0, "Awaiting Response"], subject);
+  }
+});
+
+test("a later email that cannot be added to the ticket says so, so that it is tried again", async () => {
+  const s = setup({ failComment: new Error("Zoho Desk error: boom") }, twin());
+  await assert.rejects(receiveOdooEmail(later(), "Z1", s.deps), /boom/);
+  assert.deepEqual([s.desk.created.length, s.db.tables.tickets[0].status], [0, "Awaiting Response"]);
+});
+
+test("when the Zoho copy is not in Care's list, the later email is a ticket of its own, and what follows goes there", async () => {
+  // Zoho took the first email for spam: its ticket is in the ledger but not in the list
+  const s = setup({}, { tickets: [], odoo_inbound: [{ odoo_ticket_id: 15, care_ticket_id: "Zspam", kind: "created" }] });
+  const [r, said] = await silent(() => receiveOdooEmail(later({ files: [photo, invoice], skipped: ["video.mov"] }), "Zspam", s.deps));
+  assert.deepEqual(r, { careTicketId: "Z1", number: "50001", action: "created" });
+  const c = s.desk.created[0];
+  assert.deepEqual([c.subject, c.name, c.email, c.channel, c.description], ["Re: Sink arrived damaged", "Jane Doe", "jane@example.com", "Email", "<p>I forgot the photos, here they are.</p>"]);
+  assert.deepEqual(s.desk.attached.map((f) => [f.id, f.name]), [["Z1", "dent.jpg"], ["Z1", "invoice.pdf"]]);
+  assert.equal(s.desk.comments.length, 0);
+  assert.equal(s.db.tables.odoo_inbound[0].care_ticket_id, "Z1");
+  assert.match(said.join(" "), /1 file\(s\) of a later email left in Odoo/);
 });
