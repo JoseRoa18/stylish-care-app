@@ -23,7 +23,9 @@ import { sourceCounts } from "./kb.js";
 import { learnPending } from "./resolved-tickets.js";
 import { geminiConfigured } from "./gemini.js";
 import { supabase } from "./supabase.js";
-import { maybeSync, queryTickets, ticketCounts } from "./tickets-sync.js";
+import { maybeSync, queryTickets, ticketCounts, ticketsOfOdoo } from "./tickets-sync.js";
+import { searchOdooContent } from "./odoo-desk.js";
+import { odooConfigured } from "./odoo-rpc.js";
 import { feedbackMetrics } from "./feedback.js";
 import { answerVisitorChat } from "./chatbot.js";
 import { wixConfigured, searchOrdersByEmail, searchProducts } from "./wix.js";
@@ -404,17 +406,22 @@ export function createApp() {
     let counts = { all: 0, active: 0, closed: 0, byStatus: {} };
     let error = null;
     try {
-      // metadata search (fast, local) + Zoho content search (finds keywords
-      // inside the email bodies) run together when the agent is searching
-      const [local, contentHits] = await Promise.all([
+      // metadata search (fast, local) + content search (finds keywords inside
+      // the email bodies) run together when the agent is searching. Each
+      // system is asked about the tickets it keeps: Zoho, and Odoo.
+      const inText = Boolean(q?.trim()) && page === 1;
+      const [local, zohoHits, odooHits] = await Promise.all([
         queryTickets({ view, q, page, pageSize, sort }),
-        q?.trim() && page === 1 ? searchTicketsContent(q).catch(() => []) : [],
+        inText ? searchTicketsContent(q).catch(() => []) : [],
+        inText && odooConfigured() ? searchOdooContent(q).then(ticketsOfOdoo).catch(() => []) : [],
       ]);
       tickets = local.tickets;
       total = local.total;
-      if (Array.isArray(contentHits) && contentHits.length) {
+      const contentHits = [...(Array.isArray(zohoHits) ? zohoHits : []), ...odooHits];
+      if (contentHits.length) {
         const seen = new Set(tickets.map((t) => t.id));
-        const extras = contentHits.filter((t) => t.id && !seen.has(t.id));
+        // once each: a ticket whose copy is in Zoho can be found by both
+        const extras = contentHits.filter((t) => t.id && !seen.has(t.id) && seen.add(t.id));
         tickets = [...tickets, ...extras].sort((a, b) =>
           (a.modifiedTime || "") < (b.modifiedTime || "") ? 1 : -1
         );

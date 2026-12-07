@@ -4,19 +4,14 @@
 // every other one is a Zoho Desk ticket (zoho.js), handled exactly as before.
 //
 // Odoo is taking over from Zoho a piece at a time. A ticket there can be made,
-// read, answered, noted, renamed, moved between statuses and put away; folding
-// two into one cannot be done yet, and says so instead of handing an Odoo id
-// to Zoho.
+// read, answered, noted, renamed, moved between statuses, folded into another
+// and put away.
 
 import * as zoho from "./zoho.js";
 import * as od from "./odoo-desk.js";
 import { odooIsDesk } from "./odoo-rpc.js";
 
 const either = (inZoho, inOdoo) => (id, ...rest) => (od.isOdooId(id) ? inOdoo(id, ...rest) : inZoho(id, ...rest));
-
-const notYet = (what) => async () => {
-  throw Object.assign(new Error(`${what} is not available yet for a ticket that lives in Odoo`), { status: 501 });
-};
 
 // ── reading ──────────────────────────────────────────────────
 export const getConversation = either(zoho.getConversation, (id) => od.getOdooConversation(id));
@@ -41,8 +36,16 @@ export const updateTicketSubject = either(zoho.updateTicketSubject, (id, subject
 export const markTicketSpam = either(zoho.markTicketSpam, (id) => od.archiveOdooTicket(id));
 export const moveTicketToTrash = either(zoho.moveTicketToTrash, (id) => od.archiveOdooTicket(id));
 
-export function mergeTickets(primaryId, secondaryIds) {
-  if ([primaryId, ...(secondaryIds || [])].some(od.isOdooId)) return notYet("Merging")();
+// Tickets are folded into one where they are kept: Odoo moves its own, Zoho
+// its own. One of each cannot be made into one ticket, since neither system
+// can take in the other's emails, and that is said instead of half-done.
+export async function mergeTickets(primaryId, secondaryIds) {
+  const all = [primaryId, ...(secondaryIds || [])];
+  const inOdoo = all.filter(od.isOdooId).length;
+  if (inOdoo === all.length) return od.mergeOdooTickets(primaryId, secondaryIds);
+  if (inOdoo) {
+    throw Object.assign(new Error("A new ticket (kept in Odoo) and an older one (kept in Zoho) cannot be merged into one"), { status: 422 });
+  }
   return zoho.mergeTickets(primaryId, secondaryIds);
 }
 

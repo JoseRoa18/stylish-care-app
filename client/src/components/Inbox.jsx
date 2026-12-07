@@ -862,6 +862,9 @@ function BestBuyTicketRow({ ticket, open, onToggle }) {
 // the slow part of triage, so this closes them in one pass — sequentially, to
 // stay inside Zoho's rate limit, and it reports what failed instead of
 // pretending everything worked.
+const keptInOdoo = (t) => String(t.id).startsWith("odoo:");
+const MIXED_MERGE = "New tickets (short numbers) and older ones are kept in different systems and can't be merged together";
+
 function BulkBar({ ids, tickets, onClear, onPickAll, onDone }) {
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(0);
@@ -870,9 +873,13 @@ function BulkBar({ ids, tickets, onClear, onPickAll, onDone }) {
 
   const allIds = tickets.map((t) => t.id);
   const chosen = tickets.filter((t) => ids.includes(t.id));
-  // Best Buy rows mirror marketplace threads, not Zoho tickets — they can't be
+  // Best Buy rows mirror marketplace threads, not tickets — they can't be
   // merged, so they're excluded rather than failing halfway through.
   const mergeable = chosen.filter((t) => !String(t.id).startsWith("bb:"));
+  // Tickets are merged where they are kept: the new ones (in Odoo) with each
+  // other, the older ones (in Zoho) with each other, never one of each.
+  const mixed = new Set(mergeable.map(keptInOdoo)).size > 1;
+  const canMerge = mergeable.length >= 2 && !mixed;
   // the oldest ticket survives: it holds the original conversation
   const primary = [...mergeable].sort((a, b) => Number(a.number) - Number(b.number))[0];
 
@@ -926,11 +933,11 @@ function BulkBar({ ids, tickets, onClear, onPickAll, onDone }) {
       <button
         className="btn sm"
         onClick={mergeAll}
-        disabled={busy || mergeable.length < 2}
-        title={mergeable.length < 2 ? "Select at least two Zoho tickets" : `Merge into #${primary.number}`}
+        disabled={busy || !canMerge}
+        title={mixed ? MIXED_MERGE : mergeable.length < 2 ? "Select at least two tickets" : `Merge into #${primary.number}`}
         style={{ marginLeft: "auto" }}
       >
-        {mergeable.length >= 2 ? `Merge into #${primary.number}` : "Merge"}
+        {canMerge ? `Merge into #${primary.number}` : "Merge"}
       </button>
       <button className="btn sm primary" onClick={closeAll} disabled={busy}>
         {busy ? `Working ${done}/${ids.length}…` : `Close ${ids.length}`}
@@ -1037,6 +1044,7 @@ function TicketRow({ ticket, open, onToggle, statusOptions = [], onChanged, onSt
   // merge with other tickets from the same customer (#10)
   const [mergeOpen, setMergeOpen] = useState(false);
   const [related, setRelated] = useState(null);
+  const [elsewhere, setElsewhere] = useState(0); // same customer, kept in the other system
   const [mergeSel, setMergeSel] = useState(new Set());
   const [merging, setMerging] = useState(false);
   const openMerge = async () => {
@@ -1044,7 +1052,11 @@ function TicketRow({ ticket, open, onToggle, statusOptions = [], onChanged, onSt
     if (!related) {
       try {
         const r = await api.related(ticket.id);
-        setRelated(r.tickets || []);
+        const all = (r.tickets || []).filter((t) => !String(t.id).startsWith("bb:"));
+        // only the ones kept where this ticket is can be merged into it
+        const here = all.filter((t) => keptInOdoo(t) === keptInOdoo(ticket));
+        setRelated(here);
+        setElsewhere(all.length - here.length);
       } catch {
         setRelated([]);
       }
@@ -1906,7 +1918,11 @@ function TicketRow({ ticket, open, onToggle, statusOptions = [], onChanged, onSt
                 {!related ? (
                   <span style={{ fontSize: 13, color: "var(--ink-faint)" }}><span className="spin" /> Looking for tickets from {ticket.customerEmail}…</span>
                 ) : related.length === 0 ? (
-                  <span style={{ fontSize: 13, color: "var(--ink-faint)" }}>No other tickets from this customer.</span>
+                  <span style={{ fontSize: 13, color: "var(--ink-faint)" }}>
+                    {elsewhere
+                      ? `This customer's ${elsewhere} other ticket${elsewhere > 1 ? "s are" : " is"} ${keptInOdoo(ticket) ? "older" : "newer"}, kept in a different system, and can't be merged with this one.`
+                      : "No other tickets from this customer."}
+                  </span>
                 ) : (
                   <>
                     <div style={{ fontSize: 12, color: "var(--ink-faint)", marginBottom: 8 }}>
@@ -1931,6 +1947,11 @@ function TicketRow({ ticket, open, onToggle, statusOptions = [], onChanged, onSt
                     <button className="btn sm primary" style={{ marginTop: 8 }} disabled={!mergeSel.size || merging} onClick={doMerge}>
                       {merging ? <><span className="spin" /> Merging…</> : `Merge ${mergeSel.size || ""} into #${ticket.number}`}
                     </button>
+                    {elsewhere > 0 && (
+                      <div style={{ fontSize: 12, color: "var(--ink-faint)", marginTop: 8 }}>
+                        {elsewhere} {keptInOdoo(ticket) ? "older" : "newer"} ticket{elsewhere > 1 ? "s" : ""} from this customer {elsewhere > 1 ? "are" : "is"} not listed: kept in a different system, {elsewhere > 1 ? "they" : "it"} can't be merged with this one.
+                      </div>
+                    )}
                   </>
                 )}
               </div>

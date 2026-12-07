@@ -320,6 +320,38 @@ export async function queryTickets({ view = "active", q = "", page = 1, pageSize
   return { tickets: (data || []).map(rowToTicket), total: count || 0 };
 }
 
+// The tickets Care lists for these Odoo ticket numbers (what a search inside
+// Odoo's messages finds): the ticket itself where it is kept in Odoo, its copy
+// in Zoho where it was opened before that. One Care does not list is left out.
+export async function ticketsOfOdoo(odooTicketIds) {
+  const ids = [...new Set((odooTicketIds || []).map(Number).filter(Number.isSafeInteger))];
+  if (!ids.length) return [];
+  const { data, error } = await supabase.from("tickets").select("*").in("odoo_ticket_id", ids);
+  if (error) throw new Error(error.message);
+  return (data || []).map(rowToTicket);
+}
+
+const isClosed = (status) => /closed/i.test(status || "");
+
+/**
+ * What the row of the ticket that stays has to say once others were folded
+ * into it, for a ticket whose row is all Care has (one kept in Odoo; a Zoho
+ * ticket's row is rewritten by the next sync). `mine` is its row before the
+ * merge, `others` the rows of the tickets folded in. The newest thing a
+ * customer wrote on any of them is now on this one; and if this one was closed
+ * while one of the others was not, it is opened again (`reopen`) — work that
+ * was open must not end up out of sight inside a closed ticket.
+ */
+export function mergedRow(mine, others = []) {
+  const patch = {};
+  const times = [mine, ...others].map((r) => r?.customer_response_time).filter((t) => t && Number.isFinite(Date.parse(t)));
+  const latest = times.sort((a, b) => Date.parse(a) - Date.parse(b)).pop();
+  if (latest && latest !== mine?.customer_response_time) patch.customer_response_time = latest;
+  const reopen = Boolean(mine) && isClosed(mine.status) && others.some((r) => r && !isClosed(r.status));
+  if (reopen) Object.assign(patch, { status: "Open", closed_time: null });
+  return { patch, reopen };
+}
+
 // Other tickets from the SAME customer (for the merge picker) — most recent
 // first, active ones floated to the top.
 export async function relatedTickets(ticketId, limit = 20) {

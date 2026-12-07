@@ -232,10 +232,11 @@ test("changing the status, the subject, and putting a ticket away are written to
   await assert.rejects(desk.updateTicketSubject("odoo:60", ""), /Missing subject/);
 });
 
-test("folding tickets into one is not done in Odoo yet, and says so", async () => {
+// (folding two Odoo tickets into one: odoo-merge.test.js)
+test("a ticket kept in Odoo and one kept in Zoho are not folded into one: it says so and touches neither", async () => {
   fresh();
-  await assert.rejects(desk.mergeTickets("odoo:60", ["odoo:61"]), (e) => e.status === 501);
-  await assert.rejects(desk.mergeTickets("675000000042441042", ["odoo:61"]), (e) => e.status === 501);
+  await assert.rejects(desk.mergeTickets("odoo:60", ["odoo:61", "675000000042441042"]), (e) => e.status === 422 && /cannot be merged/.test(e.message));
+  await assert.rejects(desk.mergeTickets("675000000042441042", ["odoo:61"]), (e) => e.status === 422);
   assert.equal(calls.length, 0);
 });
 

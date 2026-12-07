@@ -339,21 +339,25 @@ async function readThread(id) {
     files: new Map(fileRows.map((a) => [a.id, { id: String(a.id), name: a.name || "attachment", size: Number(a.file_size) || 0 }])),
     addresses: new Map(partnerRows.map((p) => [p.id, str(p.email)])),
   };
+  const t = made[0];
   const messages = [];
   const notes = [];
+  let older = 0; // said before this ticket existed: it came with a ticket merged into this one
   for (const m of rows) {
     const one = toCareMessage(m, ctx);
     if (one.note) notes.push(one.note);
-    else messages.push(one.message);
+    else {
+      messages.push(one.message);
+      if (t && str(m.create_date) < str(t.create_date)) older++;
+    }
   }
   // A ticket made by hand has no email that opened it. What was written when
   // it was made — the notes of a call, a visitor's chat message — is its
-  // description, and is shown as the first thing said, as Zoho shows it.
-  const t = made[0];
+  // description, and is shown as the first thing said on it, as Zoho shows it.
   const byEmail = rows.some((m) => m.message_type === "email" && cameWith(t?.create_date, m.create_date));
   if (t && !byEmail && htmlToText(t.description)) {
     const who = customerOf(t.partner_name, t.partner_email);
-    messages.unshift({
+    messages.splice(older, 0, {
       id: `opening-${ticketId}`,
       direction: "in",
       from: who.email ? `${who.name} <${who.email}>` : who.name,
@@ -377,6 +381,25 @@ export async function getOdooConversation(id) {
 /** The team's notes on the ticket: what zoho.listTicketComments gives. */
 export async function listOdooNotes(id) {
   return (await readThread(id)).notes;
+}
+
+/**
+ * Odoo's own numbers of the tickets that have `q` in something said on them —
+ * an email, a reply, a note — or in what was typed when they were made, the
+ * ones written on last first: what zoho.searchTicketsContent looks through in
+ * Zoho. They are numbers, not tickets, because Care finds its own ticket by
+ * them: for one opened before tickets were kept in Odoo, that is its copy in
+ * Zoho. Under three letters nothing is looked for.
+ */
+export async function searchOdooContent(q, { limit = 20 } = {}) {
+  const s = str(q);
+  if (s.length < 3) return [];
+  const [said, typed] = await Promise.all([
+    // a message is kept as HTML, where & < > are written as entities
+    odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["message_type", "in", SPOKEN], ["body", "ilike", escapeHtml(s)]]], { fields: ["res_id"], order: "id desc", limit: limit * 10 }),
+    odoo("helpdesk.ticket", "search_read", [[["description", "ilike", escapeHtml(s)]]], { fields: ["create_date"], order: "id desc", limit }),
+  ]);
+  return [...new Set([...said.map((m) => m.res_id), ...typed.map((t) => t.id)])].slice(0, limit);
 }
 
 // ── files ────────────────────────────────────────────────────
@@ -694,4 +717,61 @@ export async function renameOdooTicket(id, subject) {
 export async function archiveOdooTicket(id) {
   await odoo("helpdesk.ticket", "write", [[odooId(id)], { active: false }]);
   return { archived: true };
+}
+
+// ── folding tickets into one ─────────────────────────────────
+// Odoo's own merge is an extra app (Data Cleaning) that is not installed, so
+// Care does what it would do. A message or a file belongs to a ticket by one
+// number on it: everything said on the other ticket, and every file on it, is
+// handed to the ticket that stays, and the other is archived. A customer who
+// later answers an email that was on the other ticket reaches the one that
+// stays, since Odoo files an answer where the message it answers is. Odoo lets
+// only a settings admin move a message, which Care's login is.
+
+/**
+ * Folds `secondaryIds` into `primaryId`: what zoho.mergeTickets does. Nobody
+ * is emailed. Each ticket folded in leaves a note on the one that stays saying
+ * which it was — with what was typed when it was made, if no email opened it:
+ * that is not a message, and would be left behind. Stopped halfway (Odoo not
+ * answering), it can be asked for again: what has moved stays moved.
+ */
+export async function mergeOdooTickets(primaryId, secondaryIds) {
+  const into = odooId(primaryId);
+  const others = [...new Set((secondaryIds || []).map(odooId))].filter((n) => n !== into);
+  if (!others.length) throw Object.assign(new Error("No tickets selected to merge"), { status: 400 });
+  const rows = await odoo("helpdesk.ticket", "search_read", [[["id", "in", [into, ...others]], ["active", "in", [true, false]]]], { fields: ["name", "description", "create_date", "partner_name", "partner_email", "active"] });
+  const byId = new Map(rows.map((t) => [t.id, t]));
+  // every one of them has to be there before anything is moved
+  const gone = [into, ...others].find((n) => !byId.has(n) || (n === into && !byId.get(n).active));
+  if (gone) throw Object.assign(new Error(`Ticket #${gone} is not in Odoo any more: nothing was merged`), { status: 404 });
+  for (const n of others) await foldInto(byId.get(into), byId.get(n));
+  return { merged: others.length };
+}
+
+async function foldInto(primary, other) {
+  const [said, files, moved] = await Promise.all([
+    odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["res_id", "=", other.id], ["message_type", "in", SPOKEN]]], { fields: ["message_type", "create_date"], order: "id asc" }),
+    odoo("ir.attachment", "search_read", [[["res_model", "=", "helpdesk.ticket"], ["res_id", "=", other.id]]], { fields: ["name"] }),
+    // the email it was opened with may be on the other ticket already, from a merge that stopped halfway
+    odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["res_id", "=", primary.id], ["message_type", "=", "email"]]], { fields: ["message_type", "create_date"] }),
+  ]);
+  const byEmail = [...said, ...moved].some((m) => m.message_type === "email" && cameWith(other.create_date, m.create_date));
+  const typed = byEmail ? "" : htmlToText(other.description);
+  // the files first: a message only shows the files that are on its own ticket
+  if (files.length) await odoo("ir.attachment", "write", [files.map((a) => a.id), { res_id: primary.id }]);
+  if (said.length) await odoo("mail.message", "write", [said.map((m) => m.id), { res_id: primary.id, record_name: str(primary.name) }]);
+  const who = customerOf(other.partner_name, other.partner_email);
+  const from = who.name && who.email ? `${who.name} (${who.email})` : who.name || who.email;
+  await addOdooNote(careId(primary.id), `Ticket #${other.id} "${str(other.name)}"${from ? `, from ${from},` : ""} was merged into this one.${typed ? `\n\nIt was opened with:\n\n${typed}` : ""}`);
+  if (other.active) await odoo("helpdesk.ticket", "write", [[other.id], { active: false }]);
+  // For whoever opens the emptied ticket in Odoo. Logged as Odoo logs its own
+  // changes, so it is not taken for something said on the ticket — and not
+  // worth failing a merge that is already done.
+  await odoo("helpdesk.ticket", "message_post", [[other.id]], {
+    body: textToHtml(`Merged into ticket #${primary.id} "${str(primary.name)}" from Care. What was said on this ticket, and its files, are there now.`),
+    body_is_html: true,
+    message_type: "notification",
+    subtype_xmlid: "mail.mt_note",
+    context: { mail_post_autofollow_author_skip: true, mail_create_nosubscribe: true },
+  }).catch((e) => console.error(`[odoo] ticket ${other.id}: merged into ${primary.id}, but that could not be written on it (${e.message})`));
 }

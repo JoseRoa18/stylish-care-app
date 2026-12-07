@@ -33,7 +33,7 @@ import { lookupWayfairPos } from "../wayfair.js";
 import { lookupWalmartOrders, extractWalmartNumbers } from "../walmart.js";
 import { isBazaarvoiceAlert, parseAndDraft } from "../bazaarvoice.js";
 import { retrieveRelevant } from "../retrieval.js";
-import { touchTicket, removeTicketRow, relatedTickets } from "../tickets-sync.js";
+import { touchTicket, removeTicketRow, relatedTickets, mergedRow } from "../tickets-sync.js";
 import { isOdooId } from "../odoo-desk.js";
 import { SPAM_STATUS } from "../spam.js";
 import { recordFeedback, recordSend } from "../feedback.js";
@@ -355,12 +355,33 @@ router.get("/:id/related", async (req, res) => {
 // POST /api/tickets/:id/merge  { ids } — fold those tickets into this one.
 router.post("/:id/merge", async (req, res) => {
   try {
-    const ids = (req.body.ids || []).filter(Boolean);
+    const into = req.params.id;
+    const ids = [...new Set((req.body.ids || []).filter((id) => id && id !== into))];
     if (!ids.length) return res.status(400).json({ error: "No tickets selected" });
-    await mergeTickets(req.params.id, ids);
-    // merged secondaries vanish from Zoho lists — drop their rows right away
+    // read before the merge: the rows of the tickets folded in go with them
+    let rows = [];
+    if (isOdooId(into)) {
+      try {
+        const { data } = await supabase.from("tickets").select("id,status,customer_response_time").in("id", [into, ...ids]);
+        rows = data || [];
+      } catch { /* the merge does not depend on it */ }
+    }
+    await mergeTickets(into, ids);
+    // merged secondaries vanish from the lists — drop their rows right away
     for (const id of ids) {
       try { await removeTicketRow(id); } catch { /* reconcile cleans up later */ }
+    }
+    // A ticket kept in Odoo has only its row to say when the customer last
+    // wrote and whether it is open (tickets-sync.js, mergedRow).
+    if (isOdooId(into)) {
+      try {
+        const { patch, reopen } = mergedRow(rows.find((r) => r.id === into), rows.filter((r) => r.id !== into));
+        if (reopen) {
+          // not reopened in Odoo: the row does not say it was
+          try { await updateTicketStatus(into, "Open"); } catch { delete patch.status; delete patch.closed_time; }
+        }
+        await touchTicket(into, patch);
+      } catch { /* the merge itself is done; the next look at Odoo puts the row right */ }
     }
     res.json({ ok: true, merged: ids.length });
   } catch (err) {
