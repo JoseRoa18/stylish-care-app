@@ -225,9 +225,11 @@ test("changing the status, the subject, and putting a ticket away are written to
   assert.equal(did("helpdesk.ticket", "write").length, 0, "an open ticket stays in its stage");
   fresh();
   await desk.updateTicketSubject("odoo:60", "  RA for PO 6975955 ");
+  // deleted or junk: archived, and in the stage that says there is no case — a solved one too
   await desk.moveTicketToTrash("odoo:60");
   await desk.markTicketSpam("odoo:61", true);
-  assert.deepEqual(did("helpdesk.ticket", "write").map((c) => c.args), [[[60], { name: "RA for PO 6975955" }], [[60], { active: false }], [[61], { active: false }]]);
+  assert.deepEqual(did("helpdesk.ticket", "write").map((c) => c.args), [[[60], { name: "RA for PO 6975955" }], [[60], { active: false, stage_id: 5 }], [[61], { active: false, stage_id: 5 }]]);
+  await assert.rejects(desk.moveTicketToTrash("odoo:999"), (e) => e.status === 404);
   await assert.rejects(desk.updateTicketStatus("odoo:60", " "), /Missing status/);
   await assert.rejects(desk.updateTicketSubject("odoo:60", ""), /Missing subject/);
 });

@@ -9,10 +9,21 @@
 
 import * as zoho from "./zoho.js";
 import * as od from "./odoo-desk.js";
-import { odooIsDesk } from "./odoo-rpc.js";
+import { odooIsDesk, odooConfigured } from "./odoo-rpc.js";
 import { withPassedOn, ownNotes, noteIdOf } from "./passed-on.js";
+import { tellOdoo } from "./odoo-stages.js";
 
 const either = (inZoho, inOdoo) => (id, ...rest) => (od.isOdooId(id) ? inOdoo(id, ...rest) : inZoho(id, ...rest));
+
+// A ticket kept in Zoho can have tickets of Odoo's behind it: the one its
+// first email opened there, the ones later emails opened. Once Zoho has done
+// what was asked, Odoo is told, so their stage says the same (odoo-stages.js).
+// That never fails and does not wait long: what was done in Zoho is done.
+const thenTellOdoo = (act, what) => async (id, ...rest) => {
+  const out = await act(id, ...rest);
+  if (odooConfigured()) await tellOdoo(id, what(...rest));
+  return out;
+};
 
 // ── a Zoho ticket's emails that came in through Odoo ─────────
 // Mail reaches Odoo now. An email for a ticket kept in Zoho is stored on it as
@@ -91,11 +102,13 @@ export const getThreadsForLearning = either(zohoThreadsForLearning, (id, opts) =
 export const sendReply = either(zoho.sendReply, (id, reply) => od.sendOdooReply(id, reply));
 export const addTicketComment = either(zoho.addTicketComment, (id, content, attachmentIds) => od.addOdooNote(id, content, attachmentIds));
 export const uploadTicketAttachment = either(zoho.uploadTicketAttachment, (id, file) => od.uploadOdooAttachment(id, file));
-export const updateTicketStatus = either(zoho.updateTicketStatus, (id, status) => od.setOdooStatus(id, status));
+export const updateTicketStatus = either(thenTellOdoo(zoho.updateTicketStatus, (status) => ({ status })), (id, status) => od.setOdooStatus(id, status));
 export const updateTicketSubject = either(zoho.updateTicketSubject, (id, subject) => od.renameOdooTicket(id, subject));
-// Odoo has no spam box and no bin: junk and deleted tickets are both archived there.
-export const markTicketSpam = either(zoho.markTicketSpam, (id) => od.archiveOdooTicket(id));
-export const moveTicketToTrash = either(zoho.moveTicketToTrash, (id) => od.archiveOdooTicket(id));
+// Odoo has no spam box and no bin: junk and deleted tickets are both archived
+// there, in its "Cancelled" stage. What a Zoho ticket left in Odoo goes to
+// that stage too.
+export const markTicketSpam = either(thenTellOdoo(zoho.markTicketSpam, (isSpam = true) => (isSpam ? { gone: true } : null)), (id) => od.archiveOdooTicket(id));
+export const moveTicketToTrash = either(thenTellOdoo(zoho.moveTicketToTrash, () => ({ gone: true })), (id) => od.archiveOdooTicket(id));
 
 // Tickets are folded into one where they are kept: Odoo moves its own, Zoho
 // its own. One of each cannot be made into one ticket, since neither system

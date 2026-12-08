@@ -128,8 +128,13 @@ export function statusFor(stage, current) {
  * The Odoo stage a ticket has to move to when Care gives it `status`, or null
  * when it can stay where it is. `stageList` is the team's stages in Odoo's
  * order. Only three things are told to Odoo: closed, waiting, being worked on.
+ *
+ * An open ticket nobody has taken stays in the first stage ("New"). It is
+ * being worked on ("In Progress") once somebody is `assigned` to it in Odoo —
+ * Care itself has no such thing as an assignee — or once it comes back from
+ * waiting or from closed: somebody has dealt with it by then.
  */
-export function stageFor(status, stageList, currentId) {
+export function stageFor(status, stageList, currentId, { assigned = false } = {}) {
   const current = stageList.find((s) => s.id === currentId);
   if (/closed/i.test(str(status))) {
     if (current?.closed) return null;
@@ -143,10 +148,23 @@ export function stageFor(status, stageList, currentId) {
   const open = stageList.filter((s) => !s.closed);
   const hold = open.find((s) => /hold|wait/i.test(s.name));
   if (/hold|await|waiting|pending/i.test(str(status))) return hold && hold.id !== currentId ? hold.id : null;
-  // any other status is a ticket someone is working on
-  if (current && !current.closed && current.id !== hold?.id) return null;
+  // any other status is an open ticket
+  if (current && !current.closed && current.id !== hold?.id && !assigned) return null;
   const working = open.filter((s) => s.id !== hold?.id);
-  return (working.find((s) => /progress/i.test(s.name)) || working[working.length - 1] || open[0])?.id ?? null;
+  const progress = (working.find((s) => /progress/i.test(s.name)) || working[working.length - 1] || open[0])?.id ?? null;
+  return progress !== currentId ? progress : null;
+}
+
+/**
+ * The stage for a ticket that is no longer one in Care: deleted, junk, or
+ * folded into another. "Cancelled" where the team has such a stage; without
+ * one, any stage that puts it away. Null when it is there already.
+ */
+export function stageWhenGone(stageList, currentId) {
+  const closed = stageList.filter((s) => s.closed);
+  const cancelled = closed.find((s) => /cancel/i.test(s.name));
+  if (cancelled) return cancelled.id !== currentId ? cancelled.id : null;
+  return closed.some((s) => s.id === currentId) ? null : closed[0]?.id ?? null;
 }
 
 /** An Odoo ticket record → Care's ticket. `known` is what Care already holds for it. */
@@ -752,13 +770,51 @@ export async function addOdooNote(id, content, attachmentIds) {
  */
 export async function setOdooStatus(id, status) {
   if (!str(status)) throw Object.assign(new Error("Missing status"), { status: 400 });
-  const t = await readTicket(id, ["stage_id", "team_id"]);
-  const all = [...(await stages()).values()];
-  const teamId = refId(t.team_id);
-  const own = all.filter((s) => !s.teams.length || s.teams.includes(teamId));
-  const next = stageFor(status, own.length ? own : all, refId(t.stage_id));
+  const t = await readTicket(id, ["stage_id", "team_id", "user_id"]);
+  const next = stageFor(status, await odooStagesOf(refId(t.team_id)), refId(t.stage_id), { assigned: Boolean(refId(t.user_id)) });
   if (next) await odoo("helpdesk.ticket", "write", [[t.id], { stage_id: next }]);
   return { status: str(status) };
+}
+
+/** The stages a team's tickets move between, in Odoo's order: [{ id, name, closed }]. */
+export async function odooStagesOf(teamId) {
+  const all = [...(await stages()).values()];
+  const own = all.filter((s) => !s.teams.length || s.teams.includes(teamId));
+  return own.length ? own : all;
+}
+
+// ── where tickets stand in Odoo (odoo-stages.js) ─────────────
+/**
+ * Odoo's ticket id → { id, stageId, stage, closed, teamId, assigned, archived },
+ * archived tickets included. With `ids`, those tickets (one Odoo no longer has
+ * is not in the answer); with `open`, every ticket in a stage that is not a
+ * closed one; with neither, all of them.
+ */
+export async function odooStandings({ ids, open = false } = {}) {
+  const domain = [["active", "in", [true, false]]];
+  if (ids) {
+    if (!ids.length) return new Map();
+    domain.push(["id", "in", ids.map(Number)]);
+  }
+  if (open) domain.push(["stage_id.fold", "=", false]);
+  const [rows, byStage] = await Promise.all([
+    odoo("helpdesk.ticket", "search_read", [domain], { fields: ["stage_id", "team_id", "user_id", "active"], order: "id asc" }),
+    stages(),
+  ]);
+  return new Map(rows.map((t) => {
+    const stage = byStage.get(refId(t.stage_id));
+    return [t.id, { id: t.id, stageId: refId(t.stage_id), stage: stage?.name || refName(t.stage_id), closed: Boolean(stage?.closed), teamId: refId(t.team_id), assigned: Boolean(refId(t.user_id)), archived: t.active === false }];
+  }));
+}
+
+/**
+ * Moves tickets to a stage, archived ones too. Odoo writes the change on each
+ * ticket's history; nobody is emailed, unless a stage is given an email of its
+ * own in Odoo.
+ */
+export async function moveOdooTickets(odooTicketIds, stageId) {
+  if (!odooTicketIds.length) return;
+  await odoo("helpdesk.ticket", "write", [odooTicketIds.map(Number), { stage_id: stageId }]);
 }
 
 export async function renameOdooTicket(id, subject) {
@@ -769,10 +825,23 @@ export async function renameOdooTicket(id, subject) {
 
 /**
  * Takes the ticket out of sight: archived in Odoo, where it can be restored.
- * Odoo has no spam box and no bin, so junk and deleted tickets both end here.
+ * Odoo has no spam box and no bin, so junk and deleted tickets both end here,
+ * in the stage that says there is no case ("Cancelled") — whoever looks for
+ * archived tickets in Odoo must not find it as one still to be answered.
  */
 export async function archiveOdooTicket(id) {
-  await odoo("helpdesk.ticket", "write", [[odooId(id)], { active: false }]);
+  const ticketId = odooId(id);
+  const values = { active: false };
+  try {
+    const t = await readTicket(id, ["stage_id", "team_id"]);
+    const next = stageWhenGone(await odooStagesOf(refId(t.team_id)), refId(t.stage_id));
+    if (next) values.stage_id = next;
+  } catch (e) {
+    if (e.status === 404) throw e;
+    // the stage is not worth failing for: the ticket is put away all the same
+    console.error(`[odoo] ticket ${ticketId}: archived without its stage being changed (${e.message})`);
+  }
+  await odoo("helpdesk.ticket", "write", [[ticketId], values]);
   return { archived: true };
 }
 

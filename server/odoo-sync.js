@@ -15,6 +15,9 @@
 //   · what someone did in Odoo itself to a ticket kept there: one closed there
 //     is closed here, one archived or deleted there leaves the list.
 //
+// And one thing goes the other way: where the stage of a ticket in Odoo no
+// longer says what Care says of the ticket, Odoo is told (odoo-stages.js).
+//
 // It runs with the inbox's own refresh (maybeSync) whenever Care can read
 // Odoo, whether new tickets are kept there (ODOO_DESK) or still go to Zoho.
 
@@ -23,6 +26,7 @@ import * as odooDesk from "./odoo-desk.js";
 import * as careDesk from "./desk.js";
 import { receiveOdooTicket, receiveOdooEmail } from "./odoo.js";
 import { upsertTickets, removeTicketRow } from "./tickets-sync.js";
+import { matchStages } from "./odoo-stages.js";
 
 const STATE_KEY = "odoo_sync"; // app_state: { lastMessageId }
 const LOOK_BACK_MS = 3 * 24 * 3600_000; // how far back a missed ticket is looked for
@@ -218,7 +222,17 @@ export async function reconcileOdoo({ db = supabase, od = odooDesk, upsert = ups
   return { active: rows.length, removed, changed: moved.length };
 }
 
-// ── all three ────────────────────────────────────────────────
+// ── what Care says, told to Odoo's stages ────────────────────
+// The other direction (odoo-stages.js): where a ticket's stage in Odoo no
+// longer says what Care says of it, the stage is moved. It comes after
+// reconcileOdoo, which has by then closed here what was closed there.
+export async function tellStages({ match = matchStages } = {}) {
+  const { moved, failed } = await match();
+  for (const m of moved) console.log(`[odoo] ticket ${m.odooId}: stage ${m.from} → ${m.to} (${m.why})`);
+  return { stages: moved.length, ...(failed.length ? { stagesFailed: failed.length } : {}) };
+}
+
+// ── all of it ────────────────────────────────────────────────
 // One step failing does not stop the others: each is about different tickets.
 let lastReconcile = 0;
 export async function syncOdoo() {
@@ -226,7 +240,7 @@ export async function syncOdoo() {
   const steps = [adoptMissed, followAnswers];
   if (Date.now() - lastReconcile > RECONCILE_MS) {
     lastReconcile = Date.now();
-    steps.push(reconcileOdoo);
+    steps.push(reconcileOdoo, tellStages);
   }
   for (const step of steps) {
     try {
