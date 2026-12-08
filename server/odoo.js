@@ -41,6 +41,7 @@ import { upsertTickets } from "./tickets-sync.js";
 import { customerOf, readOdooRecord, readOdooFiles, fetchOdooTicket, setOdooStatus, careId, isOdooId } from "./odoo-desk.js";
 import { odooConfigured, odooIsDesk } from "./odoo-rpc.js";
 import { judgeSpam, SPAM_STATUS } from "./spam.js";
+import { passedOnNote, REPLY, LATER } from "./passed-on.js";
 
 // Zoho Desk writes "[## 12345 ##]" into the subject of what it sends, so an
 // email that still carries it is the customer answering ticket 12345.
@@ -171,9 +172,10 @@ async function filesOf(t, source) {
 }
 
 // The customer answering a ticket we already have: the message joins it. Zoho's
-// API cannot add an incoming email to a ticket, so it goes in as an internal
-// note (as the Wix chat's follow-ups do — notes show inline in the thread), and
-// the ticket is put back in front of the team as a reply by email would.
+// API cannot add an incoming email to a ticket, so it is stored there as a
+// note — which Care then shows as the customer's message in the conversation,
+// not as a note (passed-on.js) — and the ticket is put back in front of the
+// team as a reply by email would.
 // Null when there is no such ticket to join: the caller opens a new one, so the
 // message is never dropped.
 async function joinTicket(t, { db, desk, source }) {
@@ -184,7 +186,7 @@ async function joinTicket(t, { db, desk, source }) {
   const ticket = data?.[0];
   if (!ticket || /^[a-z]+:/i.test(ticket.id)) return null; // not a Zoho ticket ("bb:" threads)
   try {
-    await noteOn(ticket, t, await filesOf(t, source), { db, desk, heading: "Customer reply by email" });
+    await noteOn(ticket, t, await filesOf(t, source), { db, desk, heading: REPLY });
   } catch (e) {
     if (e.auth) throw e;
     console.error(`[odoo] ticket ${t.odooId}: could not join #${number} (${e.message}), opening a new one`);
@@ -198,7 +200,6 @@ async function joinTicket(t, { db, desk, source }) {
 // the note cannot be added; a file that will not copy, or a ticket that will
 // not reopen, only says so.
 async function noteOn(ticket, t, files, { db, desk, heading, reopen = true }) {
-  const who = [t.name, t.email && `<${t.email}>`].filter(Boolean).join(" ") || "customer";
   const text = zoho.htmlToText(t.html).slice(0, MAX_NOTE) || "(empty message)";
   const attachmentIds = [];
   for (const f of files) {
@@ -208,7 +209,7 @@ async function noteOn(ticket, t, files, { db, desk, heading, reopen = true }) {
       console.error(`[odoo] ticket ${t.odooId}: a file was not copied to #${ticket.number} (${e.message})`);
     }
   }
-  await desk.addTicketComment(ticket.id, `${heading} (Odoo ticket #${t.odooId}) — ${who}:\n\n${text}`, attachmentIds.length ? attachmentIds : undefined);
+  await desk.addTicketComment(ticket.id, passedOnNote({ heading, odooId: t.odooId, name: t.name, email: t.email, text }), attachmentIds.length ? attachmentIds : undefined);
   if (reopen && !/^(open|escalated)$/i.test(ticket.status || "")) {
     try {
       await desk.updateTicketStatus(ticket.id, "Open");
@@ -368,7 +369,7 @@ export async function receiveOdooEmail(mail, careTicketId, { db = supabase, desk
   if (error) throw new Error(error.message);
   const ticket = data?.[0];
   if (ticket) {
-    await noteOn(ticket, t, files, { db, desk, heading: "Another email on this conversation", reopen: !AUTO_REPLY.test(t.subject) });
+    await noteOn(ticket, t, files, { db, desk, heading: LATER, reopen: !AUTO_REPLY.test(t.subject) });
     return { careTicketId: ticket.id, number: ticket.number, action: "reply" };
   }
   const done = await openTicket(t, { desk, mirror });

@@ -10,25 +10,82 @@
 import * as zoho from "./zoho.js";
 import * as od from "./odoo-desk.js";
 import { odooIsDesk } from "./odoo-rpc.js";
+import { withPassedOn, ownNotes, noteIdOf } from "./passed-on.js";
 
 const either = (inZoho, inOdoo) => (id, ...rest) => (od.isOdooId(id) ? inOdoo(id, ...rest) : inZoho(id, ...rest));
 
+// ── a Zoho ticket's emails that came in through Odoo ─────────
+// Mail reaches Odoo now. An email for a ticket kept in Zoho is stored on it as
+// a note, the only thing Zoho's API lets Care add (passed-on.js). Everywhere a
+// Zoho ticket is read here, those notes are what they are: messages of the
+// conversation, with their files, and not notes of the team.
+
+// A conversation shown without them would be missing something a customer
+// wrote, with nothing to say so: when the notes cannot be read (asked twice),
+// the conversation is not given either.
+const zohoNotes = (id) => zoho.listTicketComments(id).catch(() => zoho.listTicketComments(id));
+
+async function zohoConversation(id, opts) {
+  const [messages, notes] = await Promise.all([zoho.getConversation(id, opts), zohoNotes(id)]);
+  return withPassedOn(messages, notes);
+}
+
+// The photos a customer sent, for the AI's draft: newest message first, as
+// Zoho's own does. A photo on an email that came through Odoo is on its note.
+async function zohoImages(id, conversation, { maxImages = 4, maxBytesEach = 6_000_000 } = {}) {
+  const images = [];
+  for (const m of [...conversation].reverse()) {
+    if (images.length >= maxImages) break;
+    const left = { maxImages: maxImages - images.length, maxBytesEach };
+    const noteId = noteIdOf(m.id);
+    if (!noteId) { images.push(...(await zoho.fetchConversationImages(id, [m], left))); continue; }
+    for (const a of m.attachments || []) {
+      if (images.length >= maxImages) break;
+      if (!/\.(png|jpe?g|webp)$/i.test(a.name || "") || (a.size && a.size > maxBytesEach)) continue;
+      try {
+        const res = await zoho.openCommentAttachment(id, noteId, a.id);
+        images.push({ name: a.name, mime: (res.headers.get("content-type") || "image/jpeg").split(";")[0], data: Buffer.from(await res.arrayBuffer()).toString("base64") });
+      } catch {
+        /* photo unavailable — the draft just proceeds without it */
+      }
+    }
+  }
+  return images;
+}
+
+// For the learner: the same emails among the threads, as what was written to us.
+async function zohoThreadsForLearning(id, opts = {}) {
+  const [read, notes] = await Promise.all([zoho.getThreadsForLearning(id, opts), zohoNotes(id)]);
+  const clip = opts.clip ?? 2500;
+  const mails = withPassedOn([], notes).map((m) => ({
+    id: m.id, direction: "in", from: m.from, to: "", isForward: false, createdTime: m.createdTime,
+    text: m.text.length > clip ? `${m.text.slice(0, clip)} […]` : m.text,
+  }));
+  if (!mails.length) return read;
+  const threads = [...read.threads, ...mails].sort((a, b) => (String(a.createdTime || "") > String(b.createdTime || "") ? 1 : -1));
+  return { threads, total: read.total + mails.length };
+}
+
 // ── reading ──────────────────────────────────────────────────
-export const getConversation = either(zoho.getConversation, (id) => od.getOdooConversation(id));
-export const listTicketComments = either(zoho.listTicketComments, (id) => od.listOdooNotes(id));
+export const getConversation = either(zohoConversation, (id) => od.getOdooConversation(id));
+export const listTicketComments = either(async (id) => ownNotes(await zoho.listTicketComments(id)), (id) => od.listOdooNotes(id));
 export const listTicketAttachments = either(zoho.listTicketAttachments, (id) => od.listOdooAttachments(id));
-export const fetchConversationImages = either(zoho.fetchConversationImages, (id, conversation, opts) => od.fetchOdooImages(id, conversation, opts));
+export const fetchConversationImages = either(zohoImages, (id, conversation, opts) => od.fetchOdooImages(id, conversation, opts));
 export const getTicketPhone = either(zoho.getTicketPhone, (id) => od.getOdooTicketPhone(id));
 
 // A file is the ticket's in Odoo, whichever message or note it came with, so
-// the three routes Zoho needs end at the same place.
+// the three routes Zoho needs end at the same place. In Zoho, the file of a
+// message that is kept as a note is that note's.
 export const openTicketAttachment = either(zoho.openTicketAttachment, (id, attachmentId) => od.openOdooAttachment(id, attachmentId));
-export const openThreadAttachment = either(zoho.openThreadAttachment, (id, _threadId, attachmentId) => od.openOdooAttachment(id, attachmentId));
+export const openThreadAttachment = either(
+  (id, threadId, attachmentId, opts) => (noteIdOf(threadId) ? zoho.openCommentAttachment(id, noteIdOf(threadId), attachmentId, opts) : zoho.openThreadAttachment(id, threadId, attachmentId, opts)),
+  (id, _threadId, attachmentId) => od.openOdooAttachment(id, attachmentId)
+);
 export const openCommentAttachment = either(zoho.openCommentAttachment, (id, _commentId, attachmentId) => od.openOdooAttachment(id, attachmentId));
 
 // What the KB learner reads of a closed ticket (resolved-tickets.js).
 export const getTicketForLearning = either(zoho.getTicketForLearning, (id) => od.getOdooTicketForLearning(id));
-export const getThreadsForLearning = either(zoho.getThreadsForLearning, (id, opts) => od.getOdooThreadsForLearning(id, opts));
+export const getThreadsForLearning = either(zohoThreadsForLearning, (id, opts) => od.getOdooThreadsForLearning(id, opts));
 
 // ── changing ─────────────────────────────────────────────────
 export const sendReply = either(zoho.sendReply, (id, reply) => od.sendOdooReply(id, reply));

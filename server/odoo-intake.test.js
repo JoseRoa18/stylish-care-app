@@ -127,7 +127,7 @@ test("[## 42345 ##] joins ticket 42345 as a note, reopens it, and is not added t
   const r = await receiveOdooTicket(body({ _id: 16, name: "RE: Your sink [## 42345 ##]", description: "<div>Still <b>leaking</b><br>please help</div>" }), s.deps);
   assert.deepEqual(r, { careTicketId: "900", number: "42345", action: "reply" });
   assert.equal(s.desk.created.length, 0);
-  assert.deepEqual(s.desk.comments[0], { id: "900", content: "Customer reply by email (Odoo ticket #16) — Jane Doe <jane@example.com>:\n\nStill leaking \nplease help", attachmentIds: undefined });
+  assert.deepEqual(s.desk.comments[0], { id: "900", content: "Customer reply by email (Odoo ticket #16) — Jane Doe (jane@example.com):\n\nStill leaking \nplease help", attachmentIds: undefined });
   assert.deepEqual(s.desk.statuses, [{ id: "900", status: "Open" }]);
   assert.equal(s.db.tables.tickets[0].status, "Open");
   assert.equal(s.db.tables.tickets[0].odoo_ticket_id, undefined); // the original's Odoo id is not overwritten
@@ -270,7 +270,7 @@ test("a reply's text is read from Odoo too, and its files go on the note", async
   const r = await receiveOdooTicket(body({ _id: 16, name: "RE: Your sink [## 42345 ##]", description: false }), s.deps);
   assert.equal(r.action, "reply");
   assert.deepEqual(s.desk.uploaded, [{ id: "900", name: "dent.jpg" }]);
-  assert.deepEqual(s.desk.comments[0], { id: "900", content: "Customer reply by email (Odoo ticket #16) — Jane Doe <jane@example.com>:\n\nStill leaking, photo attached", attachmentIds: ["U1"] });
+  assert.deepEqual(s.desk.comments[0], { id: "900", content: "Customer reply by email (Odoo ticket #16) — Jane Doe (jane@example.com):\n\nStill leaking, photo attached", attachmentIds: ["U1"] });
   assert.equal(s.desk.attached.length, 0); // on the note, not a second time on the ticket
 });
 
@@ -401,7 +401,7 @@ test("an email that came later on the same Odoo ticket joins its Zoho copy, with
   const s = setup({}, twin());
   const r = await receiveOdooEmail(later(), "Z1", s.deps);
   assert.deepEqual(r, { careTicketId: "Z1", number: "50001", action: "reply" });
-  assert.deepEqual(s.desk.comments, [{ id: "Z1", content: "Another email on this conversation (Odoo ticket #15) — Jane Doe <jane@example.com>:\n\nI forgot the photos, here they are.", attachmentIds: ["U1"] }]);
+  assert.deepEqual(s.desk.comments, [{ id: "Z1", content: "Another email on this conversation (Odoo ticket #15) — Jane Doe (jane@example.com):\n\nI forgot the photos, here they are.", attachmentIds: ["U1"] }]);
   assert.deepEqual(s.desk.uploaded, [{ id: "Z1", name: "dent.jpg" }]);
   assert.deepEqual(s.desk.statuses, [{ id: "Z1", status: "Open" }]);
   assert.equal(s.db.tables.tickets[0].status, "Open");
