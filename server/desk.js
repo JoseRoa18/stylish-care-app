@@ -26,6 +26,10 @@ export const openTicketAttachment = either(zoho.openTicketAttachment, (id, attac
 export const openThreadAttachment = either(zoho.openThreadAttachment, (id, _threadId, attachmentId) => od.openOdooAttachment(id, attachmentId));
 export const openCommentAttachment = either(zoho.openCommentAttachment, (id, _commentId, attachmentId) => od.openOdooAttachment(id, attachmentId));
 
+// What the KB learner reads of a closed ticket (resolved-tickets.js).
+export const getTicketForLearning = either(zoho.getTicketForLearning, (id) => od.getOdooTicketForLearning(id));
+export const getThreadsForLearning = either(zoho.getThreadsForLearning, (id, opts) => od.getOdooThreadsForLearning(id, opts));
+
 // ── changing ─────────────────────────────────────────────────
 export const sendReply = either(zoho.sendReply, (id, reply) => od.sendOdooReply(id, reply));
 export const addTicketComment = either(zoho.addTicketComment, (id, content, attachmentIds) => od.addOdooNote(id, content, attachmentIds));

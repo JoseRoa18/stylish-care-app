@@ -301,7 +301,7 @@ export function toCareMessage(m, ctx) {
       id: String(m.id),
       direction: incoming ? "in" : "out",
       from: str(m.email_from),
-      to: incoming ? "" : (m.partner_ids || []).map((id) => ctx.addresses.get(id)).filter(Boolean).join(", "),
+      to: incoming ? "" : str(ctx.sentTo?.get(m.id)) || (m.partner_ids || []).map((id) => ctx.addresses.get(id)).filter(Boolean).join(", "),
       cc: "",
       author,
       createdTime,
@@ -317,8 +317,10 @@ const MESSAGE_FIELDS = ["date", "create_date", "message_type", "subtype_id", "au
 const SPOKEN = ["email", "comment", "email_outgoing", "auto_comment"];
 
 // Everything said on the ticket, oldest first, already split into the
-// customer-facing messages and the team's notes.
-async function readThread(id) {
+// customer-facing messages and the team's notes. A reply Care sent is an
+// email with addresses of its own, not contacts of Odoo's: with `recipients`
+// those are read too, so each reply says who it went to.
+async function readThread(id, { recipients = false } = {}) {
   const ticketId = odooId(id);
   const [rows, made] = await Promise.all([
     odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["res_id", "=", ticketId], ["message_type", "in", SPOKEN]]], { fields: MESSAGE_FIELDS, order: "id asc" }),
@@ -327,17 +329,19 @@ async function readThread(id) {
   const fileIds = [...new Set(rows.flatMap((m) => m.attachment_ids || []))];
   const outgoing = rows.filter((m) => m.message_type !== "email");
   const partnerIds = [...new Set(outgoing.flatMap((m) => m.partner_ids || []))];
-  const [note, team, fileRows, partnerRows] = await Promise.all([
+  const [note, team, fileRows, partnerRows, mailRows] = await Promise.all([
     subtype("mt_note"),
     staff(),
     fileIds.length ? odoo("ir.attachment", "search_read", [[["id", "in", fileIds], ["res_model", "=", "helpdesk.ticket"], ["res_id", "=", ticketId]]], { fields: ["name", "file_size"] }) : [],
     partnerIds.length ? odoo("res.partner", "read", [partnerIds, ["email"]]) : [],
+    recipients && outgoing.length ? odoo("mail.mail", "search_read", [[["mail_message_id", "in", outgoing.map((m) => m.id)]]], { fields: ["mail_message_id", "email_to"] }) : [],
   ]);
   const ctx = {
     note,
     staff: team,
     files: new Map(fileRows.map((a) => [a.id, { id: String(a.id), name: a.name || "attachment", size: Number(a.file_size) || 0 }])),
     addresses: new Map(partnerRows.map((p) => [p.id, str(p.email)])),
+    sentTo: new Map(mailRows.map((mail) => [refId(mail.mail_message_id), str(mail.email_to)])),
   };
   const t = made[0];
   const messages = [];
@@ -381,6 +385,59 @@ export async function getOdooConversation(id) {
 /** The team's notes on the ticket: what zoho.listTicketComments gives. */
 export async function listOdooNotes(id) {
   return (await readThread(id)).notes;
+}
+
+// ── reads for the KB learner (server/resolved-tickets.js) ────
+/**
+ * The ticket as the learner first looks at it: what zoho.getTicketForLearning
+ * gives, or null when Odoo no longer shows the ticket (archived or deleted).
+ * The learner only asks about tickets Care lists as "Closed", and that is the
+ * status it gets back while Odoo's stage agrees the ticket is closed; one
+ * reopened in Odoo itself comes back open. When it was closed is left to
+ * Care's own row (closedTime null): Odoo notes that moment a second apart,
+ * and the learner tells a ticket that was closed again by exactly that time.
+ */
+export async function getOdooTicketForLearning(id) {
+  const ticket = await fetchOdooTicket(id, { status: "Closed" });
+  if (!ticket) return null;
+  const { messages, notes } = await readThread(id);
+  return {
+    id: ticket.id,
+    number: ticket.number,
+    subject: ticket.subject,
+    status: ticket.status,
+    isSpam: false, // junk has a status of its own here (Closed Spam), which the learner never asks about
+    closedTime: null,
+    threadCount: messages.length,
+    commentCount: notes.length,
+    email: ticket.customerEmail,
+    webUrl: ticket.webUrl,
+  };
+}
+
+/**
+ * What was said on the ticket, for the learner: what zoho.getThreadsForLearning
+ * gives. Oldest first, each message with who it went to, long texts clipped;
+ * a long ticket keeps its first two messages (the customer's question) plus
+ * the newest. `skip({ direction, summary })` leaves a message out (the survey).
+ */
+export async function getOdooThreadsForLearning(id, { maxThreads = 20, clip = 2500, skip } = {}) {
+  const { messages } = await readThread(id, { recipients: true });
+  const kept = messages.filter((m) => !(skip && skip({ direction: m.direction, summary: m.text })));
+  const head = Math.min(2, maxThreads);
+  const picked = kept.length <= maxThreads ? kept : [...kept.slice(0, head), ...kept.slice(kept.length - (maxThreads - head))];
+  return {
+    threads: picked.map((m) => ({
+      id: m.id,
+      direction: m.direction,
+      from: m.from,
+      to: m.to,
+      isForward: false,
+      createdTime: m.createdTime,
+      text: m.text.length > clip ? `${m.text.slice(0, clip)} […]` : m.text,
+    })),
+    total: kept.length,
+  };
 }
 
 /**

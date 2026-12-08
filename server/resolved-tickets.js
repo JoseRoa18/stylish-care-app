@@ -1,7 +1,9 @@
 // server/resolved-tickets.js
-// Turns RESOLVED Zoho tickets into reusable Knowledge Base entries
-// ("situation → how we resolved it"), so the AI can ground replies in real,
-// on-brand resolutions instead of only generic templates.
+// Turns RESOLVED tickets into reusable Knowledge Base entries ("situation →
+// how we resolved it"), so the AI can ground replies in real, on-brand
+// resolutions instead of only generic templates. A ticket is read where it is
+// kept (desk.js): in Zoho Desk, or in Odoo for the ones opened since tickets
+// stay there ("odoo:<n>").
 //
 // Privacy is non-negotiable: the distiller STRIPS all personal/identifying data
 // (names, emails, phone, order/PO/RA/tracking numbers, addresses) and generalizes
@@ -16,7 +18,9 @@
 import crypto from "node:crypto";
 import { supabase, toVector } from "./supabase.js";
 import { embedDocuments } from "./embeddings.js";
-import { getTicketForLearning, getThreadsForLearning, listTicketComments } from "./zoho.js";
+import { getTicketForLearning, getThreadsForLearning, listTicketComments } from "./desk.js";
+import { isOdooId } from "./odoo-desk.js";
+import { odooConfigured } from "./odoo-rpc.js";
 
 const { GEMINI_API_KEY, GEMINI_FLASH_MODEL } = process.env;
 const MODEL = GEMINI_FLASH_MODEL || "gemini-2.5-flash";
@@ -137,9 +141,14 @@ const distill = (text) => askGemini(DISTILL_PROMPT, `${text}\n\nExtract the reus
 
 // ── who said what ────────────────────────────────────────────
 const EMAIL_RE = /[\w.+'-]+@[\w-]+(?:\.[\w-]+)+/g;
-const OUR_DOMAIN_RE = /@(?:[\w-]+\.)*(?:stylishkb\.com|sinksdirect\.ca|sinksdirect\.com|sinksdirectusa\.com|zohodesk\.com)$/i;
+// (stylishkb.odoo.com is where the team's replies leave from on a ticket kept in Odoo)
+const OUR_DOMAIN_RE = /@(?:[\w-]+\.)*(?:stylishkb\.com|stylishkb\.odoo\.com|sinksdirect\.ca|sinksdirect\.com|sinksdirectusa\.com|zohodesk\.com)$/i;
 const emailsIn = (s) => (String(s || "").match(EMAIL_RE) || []).map((e) => e.toLowerCase());
 const isOurs = (e) => OUR_DOMAIN_RE.test(e);
+// The website's form service: it writes to us in a visitor's name, from an
+// address of its own that is nobody's.
+const isFormService = (e) => /@(?:[\w-]+\.)*wix-forms\.com$/i.test(e);
+const isAPerson = (e) => !isOurs(e) && !isFormService(e);
 
 // The satisfaction survey goes out as a reply (surveys.js): it is neither a
 // resolution nor a new reply worth re-learning a ticket for.
@@ -148,17 +157,18 @@ const isSurvey = (th) => th.direction === "out" && /wrapped up your case|survey\
 // Outbound mail to someone who isn't the customer (a supplier, a dealer, a
 // colleague) carries internal details — costs, part requests — that must never
 // read as what the customer was told. The customer is the ticket's contact plus
-// whoever opened it; when our own mailbox opened it (the website's contact
-// form, a colleague's forward), it is the first outside address in the thread.
-function labelTurns(ticket, threads) {
-  const customer = new Set(emailsIn(ticket.email).filter((e) => !isOurs(e)));
+// whoever opened it; when our own mailbox or the website's form service opened
+// it (the contact form, a colleague's forward), it is the first outside address
+// in the thread.
+export function labelTurns(ticket, threads) {
+  const customer = new Set(emailsIn(ticket.email).filter(isAPerson));
   const opener = threads.find((t) => t.direction !== "out");
-  for (const e of emailsIn(opener?.from)) if (!isOurs(e)) customer.add(e);
+  for (const e of emailsIn(opener?.from)) if (isAPerson(e)) customer.add(e);
   const viaUs = !customer.size;
   if (viaUs) {
     const first = [opener?.to, ...threads.filter((t) => t.direction === "out").map((t) => t.to)]
       .flatMap(emailsIn)
-      .find((e) => !isOurs(e));
+      .find(isAPerson);
     if (first) customer.add(first);
   }
   return threads.map((t) => {
@@ -181,7 +191,8 @@ function labelTurns(ticket, threads) {
 }
 
 // Who wrote each reply the customer got. The app records every send it makes
-// (feedback.js recordSend, keyed by the Zoho thread); sends from before that
+// (feedback.js recordSend, keyed by the thread it became in Zoho, or the
+// message in Odoo); sends from before that
 // only have reply_feedback, which covers AI drafts and is matched by ticket and
 // time. A reply with neither was written by hand (in the app or in Zoho).
 async function sendHistory(ticketId) {
@@ -501,7 +512,7 @@ function isCandidate(row, prior) {
 // Tickets to look at, most recently closed first: status exactly "Closed"
 // ("Closed Wayfair" is automated RA mail), closed inside the window, and never
 // seen, closed again since, or a failed attempt worth a retry. Reads only our
-// own tables — no Zoho call — so the KB tab can show the count.
+// own tables — no call to Zoho or Odoo — so the KB tab can show the count.
 async function candidates({ since = LEARN_START, until } = {}) {
   const rows = [];
   for (let from = 0; ; from += 1000) {
@@ -515,10 +526,12 @@ async function candidates({ since = LEARN_START, until } = {}) {
     rows.push(...data);
     if (data.length < 1000) break;
   }
-  // only Zoho's own: "bb:" (Best Buy) and "odoo:" tickets are not read from Zoho
-  const zohoRows = rows.filter((r) => !/^[a-z]+:/i.test(String(r.id)));
-  const ledger = await readLedger(zohoRows.map((r) => r.id));
-  return zohoRows
+  // The tickets the learner can read: Zoho's, and Odoo's while Care can sign
+  // in there. A "bb:" row is a Best Buy thread, not a ticket.
+  const withOdoo = odooConfigured();
+  const readable = rows.filter((r) => (isOdooId(r.id) ? withOdoo : !/^[a-z]+:/i.test(String(r.id))));
+  const ledger = await readLedger(readable.map((r) => r.id));
+  return readable
     .map((r) => ({ ...r, prior: ledger.get(r.id) || null }))
     .filter((r) => isCandidate(r, r.prior));
 }
@@ -656,9 +669,10 @@ export async function learnPending({
         else stats.skipped++;
         if (r.reason) stats.reasons[r.reason] = (stats.reasons[r.reason] || 0) + 1;
       } catch (e) {
-        // A failed Zoho login fails every ticket alike: stop the run and mark
-        // none of them, so they are all still there once the login is fixed.
-        if (e.auth) throw new Error(`Zoho sign-in failed, so learning stopped (the tickets wait for the next run): ${e.message}`);
+        // A failed login (Zoho's, or Odoo's) fails every ticket kept there
+        // alike: stop the run and mark none of them, so they are all still
+        // there once the login is fixed.
+        if (e.auth) throw new Error(`${isOdooId(row.id) ? "Odoo" : "Zoho"} sign-in failed, so learning stopped (the tickets wait for the next run): ${e.message}`);
         stats.errors++;
         r = { outcome: "error", reason: e.message };
         if (!dryRun) {
