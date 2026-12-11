@@ -39,9 +39,9 @@ import { supabase } from "./supabase.js";
 import * as zoho from "./zoho.js";
 import { upsertTickets } from "./tickets-sync.js";
 import { customerOf, readOdooRecord, readOdooFiles, fetchOdooTicket, setOdooStatus, careId, isOdooId } from "./odoo-desk.js";
-import { odooConfigured, odooIsDesk } from "./odoo-rpc.js";
+import { odooConfigured, odooIsDesk, odooTime } from "./odoo-rpc.js";
 import { judgeSpam, SPAM_STATUS } from "./spam.js";
-import { passedOnNote, REPLY, LATER } from "./passed-on.js";
+import { passedOnNote, tidy, REPLY, LATER } from "./passed-on.js";
 
 // Zoho Desk writes "[## 12345 ##]" into the subject of what it sends, so an
 // email that still carries it is the customer answering ticket 12345.
@@ -149,7 +149,8 @@ async function whole(told, { source, pause }) {
       return told;
     }
     // byHand: no email opened it, so one of the team made it, in Care or in Odoo
-    if (record) return { ...parseOdooTicket({ ...record, _id: told.odooId }), saved: true, byHand: record.opened_by_email === false };
+    // time: when the email that opened it came in
+    if (record) return { ...parseOdooTicket({ ...record, _id: told.odooId }), saved: true, byHand: record.opened_by_email === false, time: odooTime(record.create_date) };
   }
   const waited = WAITS.reduce((a, b) => a + b, 0) / 1000;
   console.error(`[odoo] ticket ${told.odooId}: Odoo had not saved it after ${waited} s, using what the webhook sent`);
@@ -181,7 +182,7 @@ async function filesOf(t, source) {
 async function joinTicket(t, { db, desk, source }) {
   const number = t.subject.match(TICKET_TAG)?.[1];
   if (!number) return null;
-  const { data, error } = await db.from("tickets").select("id,number,status").eq("number", number).limit(1);
+  const { data, error } = await db.from("tickets").select("id,number,status,customer_response_time").eq("number", number).limit(1);
   if (error) throw new Error(error.message);
   const ticket = data?.[0];
   if (!ticket || /^[a-z]+:/i.test(ticket.id)) return null; // not a Zoho ticket ("bb:" threads)
@@ -196,11 +197,15 @@ async function joinTicket(t, { db, desk, source }) {
 }
 
 // The message as an internal note on a Zoho ticket, the files it brought on
-// the note itself, and the ticket put back in front of the team. Throws when
-// the note cannot be added; a file that will not copy, or a ticket that will
-// not reopen, only says so.
+// the note itself, and the ticket put back in front of the team: opened again,
+// and its clock started again from when the customer wrote. Zoho counts only
+// the emails it received itself, and a note is not one, so that time is kept
+// on Care's row (the Zoho sync does not write an older one over it,
+// tickets-sync.js). Throws when the note cannot be added; a file that will not
+// copy, a ticket that will not reopen or a row that will not take the time
+// only says so.
 async function noteOn(ticket, t, files, { db, desk, heading, reopen = true }) {
-  const text = zoho.htmlToText(t.html).slice(0, MAX_NOTE) || "(empty message)";
+  const text = tidy(zoho.htmlToText(t.html)).slice(0, MAX_NOTE) || "(empty message)";
   const attachmentIds = [];
   for (const f of files) {
     try {
@@ -210,14 +215,22 @@ async function noteOn(ticket, t, files, { db, desk, heading, reopen = true }) {
     }
   }
   await desk.addTicketComment(ticket.id, passedOnNote({ heading, odooId: t.odooId, name: t.name, email: t.email, text }), attachmentIds.length ? attachmentIds : undefined);
-  if (reopen && !/^(open|escalated)$/i.test(ticket.status || "")) {
+  if (!reopen) return;
+  const patch = {};
+  const wrote = t.time || new Date().toISOString();
+  // only ever later: emails passed on out of order must not turn the clock back
+  if (!(Date.parse(ticket.customer_response_time) >= Date.parse(wrote))) patch.customer_response_time = wrote;
+  if (!/^(open|escalated)$/i.test(ticket.status || "")) {
     try {
       await desk.updateTicketStatus(ticket.id, "Open");
-      await db.from("tickets").update({ status: "Open", modified_time: new Date().toISOString() }).eq("id", ticket.id);
+      Object.assign(patch, { status: "Open", modified_time: new Date().toISOString() });
     } catch (e) {
       console.error(`[odoo] ticket ${t.odooId}: reply added to #${ticket.number} but it was not reopened (${e.message})`);
     }
   }
+  if (!Object.keys(patch).length) return;
+  const { error } = await db.from("tickets").update(patch).eq("id", ticket.id);
+  if (error) console.error(`[odoo] ticket ${t.odooId}: reply added to #${ticket.number}, but its row was not updated (${error.message})`);
 }
 
 // The ticket stays in Odoo, where it already is: Care lists it, and reads its
@@ -362,10 +375,11 @@ export async function receiveOdooEmail(mail, careTicketId, { db = supabase, desk
     name: str(mail.name),
     email: str(mail.email),
     html: str(mail.html),
+    time: mail.time,
   };
   const files = mail.files || [];
   if (mail.skipped?.length) console.error(`[odoo] ticket ${t.odooId}: ${mail.skipped.length} file(s) of a later email left in Odoo, too big or too many`);
-  const { data, error } = await db.from("tickets").select("id,number,status").eq("id", careTicketId).limit(1);
+  const { data, error } = await db.from("tickets").select("id,number,status,customer_response_time").eq("id", careTicketId).limit(1);
   if (error) throw new Error(error.message);
   const ticket = data?.[0];
   if (ticket) {

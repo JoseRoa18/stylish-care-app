@@ -783,6 +783,49 @@ export async function odooStagesOf(teamId) {
   return own.length ? own : all;
 }
 
+// ── who wrote, and who was copied ────────────────────────────
+/**
+ * For tickets by Odoo's own id: the emails that reached each, and who they
+ * were copied to → id → { cc, emails: [{ name, email, time, to }] }, emails in
+ * the order they came.
+ *
+ * Odoo keeps the Cc of the emails that reach a ticket on the ticket, as one
+ * list. Who an email was addressed to it does not keep as such: only the
+ * people among its recipients that it knows as contacts, To and Cc together.
+ * `to` is those, less the Cc and the sender — whoever else it was addressed
+ * to is not in it. Asked while a conversation is being opened, so it does not
+ * wait long.
+ */
+export async function odooCorrespondents(odooTicketIds, { timeoutMs = 6000 } = {}) {
+  const ids = [...new Set((odooTicketIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+  const out = new Map();
+  if (!ids.length) return out;
+  const [tickets, emails] = await Promise.all([
+    odoo("helpdesk.ticket", "search_read", [[["id", "in", ids], ["active", "in", [true, false]]]], { fields: ["email_cc"] }, { timeoutMs }),
+    odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["res_id", "in", ids], ["message_type", "=", "email"]]], { fields: ["res_id", "email_from", "date", "partner_ids"], order: "id asc" }, { timeoutMs }),
+  ]);
+  const known = [...new Set(emails.flatMap((m) => m.partner_ids || []))];
+  const contacts = new Map((known.length ? await odoo("res.partner", "read", [known], { fields: ["name", "email"] }, { timeoutMs }) : []).map((p) => [p.id, p]));
+  for (const t of tickets) out.set(t.id, { cc: str(t.email_cc), copied: new Set(addressesIn(t.email_cc)), emails: [] });
+  for (const m of emails) {
+    const ticket = out.get(m.res_id);
+    const who = mailbox(m.email_from);
+    if (!ticket || !who.address) continue;
+    const from = who.address.toLowerCase();
+    const to = [];
+    for (const id of m.partner_ids || []) {
+      const p = contacts.get(id);
+      const address = mailbox(p?.email).address.toLowerCase();
+      if (!address || address === from || ticket.copied.has(address) || to.some((a) => a.endsWith(`<${address}>`) || a === address)) continue;
+      const name = str(p.name).replace(/"/g, "");
+      to.push(name && name.toLowerCase() !== address ? `"${name}" <${address}>` : address);
+    }
+    ticket.emails.push({ name: who.name || who.address, email: from, time: odooTime(m.date), to });
+  }
+  for (const t of out.values()) delete t.copied;
+  return out;
+}
+
 // ── where tickets stand in Odoo (odoo-stages.js) ─────────────
 /**
  * Odoo's ticket id → { id, stageId, stage, closed, teamId, assigned, archived },

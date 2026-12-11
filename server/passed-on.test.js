@@ -5,7 +5,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { passedOnNote, passedOnEmail, ownNotes, withPassedOn, noteIdOf, REPLY, LATER } from "./passed-on.js";
+import { passedOnNote, passedOnEmail, ownNotes, withPassedOn, withCorrespondents, tidy, noteIdOf, REPLY, LATER } from "./passed-on.js";
 
 const note = (id, content, over = {}) => ({ id, content, contentType: "plainText", isPublic: false, author: "Stylish International", createdTime: "2026-12-07T22:04:09.000Z", attachments: [], ...over });
 
@@ -60,9 +60,9 @@ test("the first notes, whose address Zoho dropped, are read too, and the email t
   const m = passedOnEmail(note("901", content));
   assert.deepEqual([m.from, m.author, m.odooTicket], ["Kay Lee", "Kay Lee", 80]);
   // what the AI reads: what she wrote, not the email she was answering
-  assert.equal(m.text, "Hi,\n I have tried ordering the grid online but cannot get the order to complete. Can I place the order with you?\n\nKay");
+  assert.equal(m.text, "Hi,\nI have tried ordering the grid online but cannot get the order to complete. Can I place the order with you?\n\nKay");
   // what the agent sees: the same, with the quoted email under "Show quoted text"
-  assert.ok(m.html.startsWith("<div>Hi,<br> I have tried ordering the grid online"));
+  assert.ok(m.html.startsWith("<div>Hi,<br>I have tried ordering the grid online"));
   assert.match(m.html, /<\/div><blockquote>On Dec 7, 2026, at 12:24 PM, Customer Service &lt;care@stylishkb\.com&gt; wrote:<br>/);
   assert.match(m.html, /<a href="https:\/\/www\.example\.com\/grid\?currency=USD">https:\/\/www\.example\.com\/grid\?currency=USD<\/a><\/blockquote>$/);
 
@@ -113,4 +113,58 @@ test("in the conversation each email is in its place by time, and a nameless add
   assert.equal(withPassedOn(messages, [notes[1]]), messages);
   // somebody who never wrote before keeps just the name
   assert.equal(withPassedOn([], [notes[0]])[0].from, "Kay Lee");
+});
+
+test("an email's text loses the line breaks of its markup, and keeps the ones that were written", () => {
+  // as an email written in Outlook comes out of its HTML: a break after every tag, on top of the file's own
+  const raw = "Hi Eddy, \n\r\n \n\r\n\n\r\n Thank you for your response. \n\r\n \n\r\n\n\r\n Thanks, \n\r\n \n\r\n\n\r\n Tanner \n\r\n \u00a0\r\n \ufeff\r\n From: Customer Service\n\r\n Sent: December 7";
+  assert.equal(tidy(raw), "Hi Eddy,\n\nThank you for your response.\n\nThanks,\n\nTanner\n\nFrom: Customer Service\n\nSent: December 7");
+  assert.equal(tidy("One\nTwo\n\nThree"), "One\nTwo\n\nThree", "what was already as written is left alone");
+  assert.deepEqual([tidy(""), tidy(undefined), tidy(" \n \ufeff\n ")], ["", "", ""]);
+  // the first notes were stored with those breaks, as Zoho gives them back: read, they are as written
+  const m = passedOnEmail(note("904", "Customer reply by email (Odoo ticket #91) — Tanner Poulin :\n\nHi Eddy, \n\n \n\n\n\n Thank you for your response. \n\n \n\n\n\n Thanks, \n\n \n\n\n\n Tanner"));
+  assert.equal(m.text, "Hi Eddy,\n\nThank you for your response.\n\nThanks,\n\nTanner");
+  assert.equal(m.html, "<div>Hi Eddy,<br><br>Thank you for your response.<br><br>Thanks,<br><br>Tanner</div>");
+});
+
+test("who sent an email that came through Odoo, who it was addressed to and who was copied, are taken from what Odoo still holds of it", () => {
+  const at = (iso) => ({ createdTime: iso });
+  const messages = [
+    { id: "T1", direction: "in", from: '"Ari Jay" <ari@example.com>', to: "care@example.com", cc: "", author: "Ari Jay" },
+    { id: "T2", direction: "out", from: "care@example.com", to: "tanner@builder.example", cc: "allie@example.com", author: "Agent" },
+    // the address Zoho dropped from the first notes
+    passedOnEmail(note("N1", "Customer reply by email (Odoo ticket #91) — Tanner Poulin :\n\nPlease proceed.", at("2026-12-08T14:12:11.000Z"))),
+    passedOnEmail(note("N2", passedOnNote({ heading: LATER, odooId: 91, name: "Allie Z", email: "allie@example.com", text: "Thanks all" }), at("2026-12-08T16:00:00.000Z"))),
+    // Tanner again, later on: his second email, not his first
+    passedOnEmail(note("N5", passedOnNote({ heading: LATER, odooId: 91, name: "Tanner Poulin", email: "tanner@builder.example", text: "Any news?" }), at("2026-12-09T10:00:30.000Z"))),
+    passedOnEmail(note("N3", passedOnNote({ heading: REPLY, odooId: 95, name: "Gordon R", email: "", text: "Noted" }), at("2026-12-09T11:00:00.000Z"))), // Odoo no longer has ticket 95
+    passedOnEmail(note("N4", "Customer reply by email (Odoo ticket #96) — Sam Poe :\n\nOk", at("2026-12-09T12:00:00.000Z"))), // somebody else wrote to ticket 96
+  ];
+  const CARE = '"Customer Service" <care@example.com>';
+  const known = new Map([
+    [91, { cc: '"Allie Z" <allie@example.com>, "Gordon R" <gordon@builder.example>', emails: [
+      { name: "Tanner Poulin", email: "tanner@builder.example", time: "2026-12-08T14:11:57.000Z", to: [CARE] },
+      { name: "Allie Z", email: "allie@example.com", time: "2026-12-08T15:59:00.000Z", to: [] }, // to nobody Odoo knows
+      { name: "tanner poulin", email: "tanner@builder.example", time: "2026-12-09T10:00:00.000Z", to: [CARE, "boss@builder.example"] },
+    ] }],
+    [96, { cc: "", emails: [{ name: "Jo Poe", email: "jo@example.com", time: "2026-12-09T11:59:00.000Z", to: [CARE] }] }],
+  ]);
+  const out = withCorrespondents(messages, known);
+  assert.deepEqual(out.map((m) => [m.id, m.from, m.to, m.cc]), [
+    ["T1", '"Ari Jay" <ari@example.com>', "care@example.com", ""],
+    ["T2", "care@example.com", "tanner@builder.example", "allie@example.com"],
+    ["note-N1", "Tanner Poulin <tanner@builder.example>", CARE, '"Allie Z" <allie@example.com>, "Gordon R" <gordon@builder.example>'],
+    ["note-N2", "Allie Z <allie@example.com>", "", '"Allie Z" <allie@example.com>, "Gordon R" <gordon@builder.example>'],
+    ["note-N5", "Tanner Poulin <tanner@builder.example>", `${CARE}, boss@builder.example`, '"Allie Z" <allie@example.com>, "Gordon R" <gordon@builder.example>'],
+    ["note-N3", "Gordon R", "", ""],
+    ["note-N4", "Sam Poe", "", ""],
+  ]);
+  assert.equal(out[0], messages[0], "a message Zoho has is not touched");
+  assert.equal(messages[2].from, "Tanner Poulin", "and nothing is changed in place");
+  // a note written before any email of that sender came in (clocks a little apart): the first is taken
+  const early = withCorrespondents([passedOnEmail(note("N6", "Customer reply by email (Odoo ticket #91) — Tanner Poulin :\n\nx", at("2026-12-08T14:00:00.000Z")))], known);
+  assert.equal(early[0].to, CARE);
+  // Odoo knows nothing, or was not asked: the conversation as it was
+  assert.equal(withCorrespondents(messages, new Map()), messages);
+  assert.equal(withCorrespondents(messages, undefined), messages);
 });

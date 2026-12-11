@@ -10,7 +10,7 @@
 import * as zoho from "./zoho.js";
 import * as od from "./odoo-desk.js";
 import { odooIsDesk, odooConfigured } from "./odoo-rpc.js";
-import { withPassedOn, ownNotes, noteIdOf } from "./passed-on.js";
+import { withPassedOn, withCorrespondents, ownNotes, noteIdOf } from "./passed-on.js";
 import { tellOdoo } from "./odoo-stages.js";
 
 const either = (inZoho, inOdoo) => (id, ...rest) => (od.isOdooId(id) ? inOdoo(id, ...rest) : inZoho(id, ...rest));
@@ -38,7 +38,18 @@ const zohoNotes = (id) => zoho.listTicketComments(id).catch(() => zoho.listTicke
 
 async function zohoConversation(id, opts) {
   const [messages, notes] = await Promise.all([zoho.getConversation(id, opts), zohoNotes(id)]);
-  return withPassedOn(messages, notes);
+  const all = withPassedOn(messages, notes);
+  // A note holds what the email said. Who sent it and who was copied are still
+  // in Odoo, where the email is: the agent needs both to answer everybody.
+  // Odoo not answering costs those two lines, never the conversation.
+  const reached = [...new Set(all.map((m) => m.odooTicket).filter(Boolean))];
+  if (!reached.length || !odooConfigured()) return all;
+  try {
+    return withCorrespondents(all, await od.odooCorrespondents(reached));
+  } catch (e) {
+    console.error(`[odoo] ticket ${id}: who wrote and who was copied could not be read from Odoo (${e.message})`);
+    return all;
+  }
 }
 
 // The photos a customer sent, for the AI's draft: newest message first, as

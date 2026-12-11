@@ -127,7 +127,7 @@ test("[## 42345 ##] joins ticket 42345 as a note, reopens it, and is not added t
   const r = await receiveOdooTicket(body({ _id: 16, name: "RE: Your sink [## 42345 ##]", description: "<div>Still <b>leaking</b><br>please help</div>" }), s.deps);
   assert.deepEqual(r, { careTicketId: "900", number: "42345", action: "reply" });
   assert.equal(s.desk.created.length, 0);
-  assert.deepEqual(s.desk.comments[0], { id: "900", content: "Customer reply by email (Odoo ticket #16) — Jane Doe (jane@example.com):\n\nStill leaking \nplease help", attachmentIds: undefined });
+  assert.deepEqual(s.desk.comments[0], { id: "900", content: "Customer reply by email (Odoo ticket #16) — Jane Doe (jane@example.com):\n\nStill leaking\nplease help", attachmentIds: undefined });
   assert.deepEqual(s.desk.statuses, [{ id: "900", status: "Open" }]);
   assert.equal(s.db.tables.tickets[0].status, "Open");
   assert.equal(s.db.tables.tickets[0].odoo_ticket_id, undefined); // the original's Odoo id is not overwritten
@@ -274,6 +274,23 @@ test("a reply's text is read from Odoo too, and its files go on the note", async
   assert.equal(s.desk.attached.length, 0); // on the note, not a second time on the ticket
 });
 
+test("the customer answering starts the ticket's clock again from when they wrote, even on a ticket that stays open", async () => {
+  // Zoho counts only the emails it received itself; this one is a note there
+  const record = saved({ id: 16, name: "RE: Your sink [## 42345 ##]", description: "<div>Following up</div>", create_date: "2026-12-11 15:24:47" });
+  for (const status of ["Escalated", "Awaiting Response"]) {
+    const s = setup({}, { tickets: [{ id: "900", number: "42345", status, customer_response_time: "2026-11-27T21:26:23+00:00" }] }, fakeOdoo({ record }));
+    await receiveOdooTicket(body({ _id: 16, name: "RE: Your sink [## 42345 ##]" }), s.deps);
+    const row = s.db.tables.tickets[0];
+    assert.equal(row.customer_response_time, "2026-12-11T15:24:47.000Z", status);
+    assert.equal(row.status, status === "Escalated" ? "Escalated" : "Open");
+  }
+  // with nothing but what the webhook said, the time it came
+  const s = setup({}, { tickets: [{ id: "900", number: "42345", status: "Open", customer_response_time: "2026-11-27T21:26:23+00:00" }] });
+  const before = Date.now();
+  await receiveOdooTicket(body({ _id: 16, name: "RE: Your sink [## 42345 ##]" }), s.deps);
+  assert.ok(Date.parse(s.db.tables.tickets[0].customer_response_time) >= before);
+});
+
 // ── with ODOO_DESK on: a new ticket stays in Odoo ────────────
 // Odoo as the place tickets are kept: what Care would list for ticket n.
 const odooHome = ({ gone = false, fail = null } = {}) => ({
@@ -406,6 +423,21 @@ test("an email that came later on the same Odoo ticket joins its Zoho copy, with
   assert.deepEqual(s.desk.statuses, [{ id: "Z1", status: "Open" }]);
   assert.equal(s.db.tables.tickets[0].status, "Open");
   assert.equal(s.desk.created.length, 0, "no second ticket");
+});
+
+test("a later email starts the clock again from when it came, and never turns it back", async () => {
+  const at = (status, customer_response_time) => ({ tickets: [{ id: "Z1", number: "50001", status, customer_response_time }], odoo_inbound: [{ odoo_ticket_id: 15, care_ticket_id: "Z1", kind: "created" }] });
+  const s = setup({}, at("Escalated", "2026-12-01T10:00:00+00:00"));
+  await receiveOdooEmail(later({ files: [] }), "Z1", s.deps);
+  assert.deepEqual([s.db.tables.tickets[0].customer_response_time, s.desk.statuses.length], ["2026-12-07T15:58:02.000Z", 0]);
+  // passed on after a newer one: the newer time stays
+  const s2 = setup({}, at("Open", "2026-12-08T09:00:00+00:00"));
+  await receiveOdooEmail(later({ files: [] }), "Z1", s2.deps);
+  assert.equal(s2.db.tables.tickets[0].customer_response_time, "2026-12-08T09:00:00+00:00");
+  // a mailbox answering by itself is not the customer writing
+  const s3 = setup({}, at("Awaiting Response", "2026-12-01T10:00:00+00:00"));
+  await receiveOdooEmail(later({ subject: "Automatic reply: Re: Sink", files: [] }), "Z1", s3.deps);
+  assert.equal(s3.db.tables.tickets[0].customer_response_time, "2026-12-01T10:00:00+00:00");
 });
 
 test("a mailbox answering by itself is noted on the ticket without putting it back in front of the team", async () => {

@@ -74,7 +74,7 @@ function answer(model, method, args, kwargs) {
     case "mail.mail.search_read": return world.mails.filter((m) => matches(m, args[0]));
     case "ir.model.data.search_read": return [{ res_id: { mt_comment: 1, mt_note: NOTE }[args[0].find(([f]) => f === "name")[2]] }];
     case "res.users.search_read": return [{ partner_id: [3, "Agent"] }];
-    case "res.partner.read": return [];
+    case "res.partner.read": return (world.partners || []).filter((p) => args[0].includes(p.id));
     case "ir.attachment.search_read": return [];
     default: throw new Error(`the stand-in has no answer for ${key}`);
   }
@@ -184,4 +184,35 @@ test("mail the team's own Odoo address appears in is ours, as Zoho's is", () => 
     { id: "2", direction: "out", from: "customer-care@stylishkb.odoo.com", to: "customer-care@stylishkb.odoo.com, pricing@stylishkb.com" },
   ]);
   assert.deepEqual(sides(turns), ["←customer", "→colleague"]);
+});
+
+// ── for an email of a Zoho ticket that reached Odoo (desk.js, zohoConversation) ──
+test("Odoo says which emails reached a ticket, from whom, to which of the people it knows, and who they were copied to", async () => {
+  fresh();
+  const { odooCorrespondents } = await import("./odoo-desk.js");
+  world.tickets[0].email_cc = '"Bo Lee" <bo@example.com>, cy@example.com';
+  world.tickets[2].active = false; // an archived ticket is still read
+  world.partners = [
+    { id: 3, name: "Customer Service", email: "care@example.com" },
+    { id: 7, name: "Bo Lee", email: "BO@example.com" }, // in the Cc: not in To
+    { id: 8, name: "Ana Diaz", email: "ana@example.com" }, // the sender herself
+    { id: 9, name: "dee@example.com", email: '"Dee" <dee@example.com>' },
+    { id: 10, name: "Nobody", email: false },
+  ];
+  world.messages.find((m) => m.id === 801).partner_ids = [3, 7, 8, 9, 10, 3];
+  world.messages.push(msg(830, 80, "email", "2026-12-08 11:00:00", { email_from: '"Cy Fox" <Cy@Example.com>', partner_ids: [3] }), msg(831, 80, "email", "2026-12-08 11:05:00", { email_from: false }));
+  calls = [];
+  const known = await odooCorrespondents([74, "80", 74, 999, "x", 0]);
+  assert.deepEqual([...known], [
+    [74, { cc: '"Bo Lee" <bo@example.com>, cy@example.com', emails: [
+      { name: "Ana Diaz", email: "ana@example.com", time: "2026-12-07T19:22:01.000Z", to: ['"Customer Service" <care@example.com>', "dee@example.com"] },
+      { name: "Ana Diaz", email: "ana@example.com", time: "2026-12-08T16:00:00.000Z", to: [] },
+    ] }],
+    // what the team sent is not an email that came in, nor one with no sender
+    [80, { cc: "", emails: [{ name: "Cy Fox", email: "cy@example.com", time: "2026-12-08T11:00:00.000Z", to: ['"Customer Service" <care@example.com>'] }] }],
+  ]);
+  assert.deepEqual(calls, [{ model: "helpdesk.ticket", method: "search_read" }, { model: "mail.message", method: "search_read" }, { model: "res.partner", method: "read" }]);
+  // nothing to ask about: Odoo is not asked
+  calls = [];
+  assert.deepEqual([(await odooCorrespondents([])).size, (await odooCorrespondents(undefined)).size, calls.length], [0, 0, 0]);
 });

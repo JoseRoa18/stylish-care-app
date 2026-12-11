@@ -14,6 +14,20 @@ export const LATER = "Another email on this conversation";
 const FIRST_LINE = new RegExp(`^(?:${REPLY}|${LATER}) \\(Odoo ticket #(\\d+)\\) — (.*?)\\s*:\\s*$`);
 
 /**
+ * An email's text as it was written. With its tags gone it still has the line
+ * breaks of its markup: lines of nothing but a space, four or six breaks
+ * between two paragraphs, a space before every line. One empty line between
+ * paragraphs is all that was meant.
+ */
+export const tidy = (text) =>
+  String(text || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u200b\ufeff]/g, "")
+    .replace(/[ \t\u00a0]*\n[ \t\u00a0]*/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+/**
  * The note's text. The address goes in round brackets: Zoho takes <…> in a
  * note for a tag and drops it, which left the first of these notes with a
  * name and no address.
@@ -59,7 +73,8 @@ export function passedOnEmail(note) {
   const first = (end < 0 ? content : content.slice(0, end)).match(FIRST_LINE);
   if (!first) return null;
   const who = sender(first[2]);
-  const full = decode(end < 0 ? "" : content.slice(end + 1)).trim();
+  // the first of these notes were stored with the markup's line breaks in them
+  const full = tidy(decode(end < 0 ? "" : content.slice(end + 1)));
   const said = stripQuoted(full);
   const quoted = said && full.startsWith(said) ? full.slice(said.length).trim() : "";
   const shown = said || full;
@@ -96,4 +111,37 @@ export function withPassedOn(messages, notes) {
     if (earlier) m.from = /</.test(earlier.from) ? earlier.from : `${m.author} <${earlier.from.trim()}>`;
   }
   return [...messages, ...mails].sort((a, b) => (String(a.createdTime || "") > String(b.createdTime || "") ? 1 : -1));
+}
+
+// A note is written a moment after its email came in, or with the next look
+// at Odoo; never before. A minute allows for the two clocks.
+const SLACK_MS = 60_000;
+
+/**
+ * What Odoo still holds of those emails, put on them: the address of a sender
+ * whose note has only the name, who each email was addressed to, and who it
+ * was copied to. `known` is Odoo's ticket id → { cc, emails: [{ name, email,
+ * time, to }] } (odoo-desk.js, odooCorrespondents). A note says which Odoo
+ * ticket its email reached, not which of that ticket's emails it was: it is
+ * the latest one from the same sender that had come in by the time the note
+ * was written.
+ */
+export function withCorrespondents(messages, known) {
+  if (!known?.size) return messages;
+  return messages.map((m) => {
+    const k = m.odooTicket ? known.get(m.odooTicket) : null;
+    if (!k) return m;
+    const address = String(m.from || "").match(/<([^<>\s]+@[^<>\s]+)>\s*$/)?.[1]?.toLowerCase() || (/^[^\s<>@]+@[^\s<>@]+$/.test(String(m.from || "").trim()) ? String(m.from).trim().toLowerCase() : "");
+    const name = String(m.author || "").toLowerCase();
+    const same = (k.emails || []).filter((e) => (address ? e.email === address : name && String(e.name || "").toLowerCase() === name));
+    const noted = Date.parse(m.createdTime);
+    const before = same.filter((e) => !(Date.parse(e.time) > noted + SLACK_MS));
+    // none before it (the clocks further apart than that): the first after it
+    const mail = before.length ? before.at(-1) : same[0];
+    const out = { ...m };
+    if (mail && !address) out.from = `${m.author} <${mail.email}>`;
+    if (mail?.to?.length && !out.to) out.to = mail.to.join(", ");
+    if (k.cc && !out.cc) out.cc = k.cc;
+    return out;
+  });
 }

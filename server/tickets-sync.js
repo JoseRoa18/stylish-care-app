@@ -56,18 +56,37 @@ export function rowToTicket(r) {
 // it only writes the columns of toRow.
 // `onlyNew` adds the tickets that have no row yet and leaves the others as
 // they are, for a caller that must not write over what another has stored.
-export async function upsertTickets(tickets, extra, { onlyNew = false } = {}) {
+export async function upsertTickets(tickets, extra, { onlyNew = false, db = supabase } = {}) {
   if (!tickets.length) return 0;
   const byId = new Map();
   for (const t of tickets) byId.set(t.id, t);
   const rows = [...byId.values()].map((t) => ({ ...toRow(t), ...extra }));
   for (let i = 0; i < rows.length; i += 200) {
-    const { error } = await supabase
+    const batch = rows.slice(i, i + 200);
+    if (!onlyNew) await keepLatestAnswer(batch, db);
+    const { error } = await db
       .from("tickets")
-      .upsert(rows.slice(i, i + 200), { onConflict: "id", ignoreDuplicates: onlyNew });
+      .upsert(batch, { onConflict: "id", ignoreDuplicates: onlyNew });
     if (error) throw new Error(error.message);
   }
   return rows.length;
+}
+
+// When the customer last wrote only ever moves forward. Zoho counts only the
+// emails it received itself: an answer that came in through Odoo is a note in
+// Zoho, and Care keeps its time on the row (odoo.js, noteOn). Zoho's older
+// time must not write over it — the ticket's clock would go back days, and
+// the list would put it in the wrong place.
+async function keepLatestAnswer(rows, db) {
+  const ids = rows.filter((r) => isZohoRow(r.id)).map((r) => r.id);
+  if (!ids.length) return;
+  const { data, error } = await db.from("tickets").select("id,customer_response_time").in("id", ids);
+  if (error) throw new Error(error.message);
+  const held = new Map((data || []).map((r) => [r.id, r.customer_response_time]));
+  for (const r of rows) {
+    const mine = held.get(r.id);
+    if (mine && !(Date.parse(r.customer_response_time) >= Date.parse(mine))) r.customer_response_time = mine;
+  }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
