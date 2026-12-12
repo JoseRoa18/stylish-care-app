@@ -82,9 +82,11 @@ function answer(model, method, args, kwargs) {
     case "mail.message.write": for (const m of world.messages) if (args[0].includes(m.id)) Object.assign(m, args[1]); return true;
     case "ir.attachment.search_read": return world.files.filter((f) => matches(f, args[0]));
     case "ir.attachment.write": for (const f of world.files) if (args[0].includes(f.id)) Object.assign(f, args[1]); return true;
+    case "helpdesk.team.search_read": return [{ id: 1, name: "Customer Care CA", alias_email: "customer-care@stylishkb.odoo.com", alias_domain_id: [1, "stylishkb.odoo.com"] }];
     case "ir.model.data.search_read": return [{ res_id: { mt_comment: 1, mt_note: NOTE }[args[0].find(([f]) => f === "name")[2]] }];
     case "res.users.search_read": return [{ partner_id: [3, "Agent"] }];
     case "res.partner.read": return [];
+    case "mail.mail.search_read": return []; // no mail of Care's kept on these tickets
     default: throw new Error(`the stand-in has no answer for ${key}`);
   }
 }

@@ -72,6 +72,7 @@ function answer(model, method, args, kwargs) {
     case "ir.model.data.search_read": return [{ res_id: { mt_comment: 1, mt_note: 2 }[args[0].find(([f]) => f === "name")[2]] }];
     case "res.users.search_read": return [{ partner_id: [3, "Agent"] }];
     case "res.partner.read": return [];
+    case "mail.mail.search_read": return []; // no mail of Care's kept on these tickets
     case "ir.attachment.search_read": return [];
     case "mail.message.search_read": {
       const rows = world.messages.filter((m) => matches(m, args[0])).sort((a, b) => (kwargs.order === "id desc" ? b.id - a.id : a.id - b.id));

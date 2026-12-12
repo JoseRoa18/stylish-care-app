@@ -107,6 +107,37 @@ test("what the team sends went out, and says who it went to", () => {
   assert.equal(toCareMessage({ ...sent, message_type: "email_outgoing" }, ctx).message.direction, "out");
 });
 
+test("a reply Care sent says who it went to and who was copied, as the mail that left says", () => {
+  const sent = { ...base, id: 945356, message_type: "email_outgoing", author_id: [17, "Jose Rodriguez"], email_from: '"Customer Service" <customer-care@stylishkb.odoo.com>', partner_ids: [], body: "<p>Full refund.</p>" };
+  const withMail = { ...ctx, sent: new Map([[945356, { to: "spencer@chervin.example", cc: "boss@chervin.example, ops@example.com" }]]) };
+  const { message } = toCareMessage(sent, withMail);
+  assert.deepEqual([message.direction, message.to, message.cc], ["out", "spencer@chervin.example", "boss@chervin.example, ops@example.com"]);
+  // no mail kept for it: the contacts Odoo wrote to, and no Cc
+  assert.deepEqual([toCareMessage({ ...sent, partner_ids: [21588] }, ctx).message.to, toCareMessage(sent, ctx).message.cc], ["nick@example.com", ""]);
+});
+
+test("an email that came in says who it was written to and who was copied, as far as Odoo knows", () => {
+  const known = {
+    ...ctx,
+    addresses: new Map([[3, '"Customer Service" <care@stylishkb.com>'], [7, '"Bo Lee" <bo@example.com>'], [8, "nick@example.com"], [9, "dee@example.com"]]),
+    ticketCc: '"Bo Lee" <bo@example.com>, "Al Fox" <al@example.com>',
+    opening: 924163,
+    teamAddress: '"Customer Service" <customer-care@stylishkb.odoo.com>',
+  };
+  // the email that opened the ticket: its Cc is the ticket's, whole — Al too, whom Odoo does not know
+  const first = toCareMessage({ ...base, message_type: "email", body: "<p>Hi</p>", partner_ids: [3, 7, 8] }, known).message;
+  assert.deepEqual([first.to, first.cc], ['"Customer Service" <care@stylishkb.com>', '"Bo Lee" <bo@example.com>, "Al Fox" <al@example.com>']);
+  // a later one: only who Odoo knows among its recipients, each where they were
+  const later = toCareMessage({ ...base, id: 930000, message_type: "email", body: "<p>Again</p>", partner_ids: [3, 9, 7, 3] }, known).message;
+  assert.deepEqual([later.to, later.cc], ['"Customer Service" <care@stylishkb.com>, dee@example.com', '"Bo Lee" <bo@example.com>']);
+  // a later one with nobody it knows answered the team: it was written to the team's own address
+  const answer = toCareMessage({ ...base, id: 930001, message_type: "email", body: "<p>x</p>" }, known).message;
+  assert.deepEqual([answer.to, answer.cc], ['"Customer Service" <customer-care@stylishkb.odoo.com>', ""]);
+  // the one that opened the ticket with nobody it knows: nothing is made up
+  const opened = toCareMessage({ ...base, message_type: "email", body: "<p>x</p>" }, { ...known, ticketCc: "" }).message;
+  assert.deepEqual([opened.to, opened.cc], ["", ""]);
+});
+
 test("a note is a note, however it was written", () => {
   for (const m of [
     { ...base, message_type: "comment", subtype_id: [2, "Note"], author_id: [17, "Jose Rodriguez"], body: "<p>Approved a <b>full refund</b>.</p>" },

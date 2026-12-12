@@ -302,6 +302,15 @@ function bodyHtml(body) {
 
 const nameIn = (emailFrom) => mailbox(emailFrom).name || mailbox(emailFrom).address;
 
+// A contact of Odoo's as an address to show: "Name" <address>, the address
+// alone when that is all it has, "" when it has none.
+function contactAddress(p) {
+  const address = mailbox(p?.email).address.toLowerCase();
+  if (!address) return "";
+  const name = str(p.name).replace(/"/g, "");
+  return name && name.toLowerCase() !== address ? `"${name}" <${address}>` : address;
+}
+
 /**
  * One mail.message → { note } or { message } in Care's shapes. `ctx` has the
  * note subtype's id, the staff contacts, and files and addresses by id.
@@ -314,13 +323,34 @@ export function toCareMessage(m, ctx) {
     return { note: { id: String(m.id), content: htmlToText(m.body), contentType: "plainText", isPublic: false, author, createdTime, attachments: files } };
   }
   const incoming = m.message_type === "email" && !ctx.staff.has(refId(m.author_id));
+  const known = [...new Set((m.partner_ids || []).map((id) => ctx.addresses.get(id)).filter(Boolean))];
+  let to, cc;
+  if (incoming) {
+    // Who an email that came in was written to, Odoo keeps only as the
+    // recipients it knows as contacts, To and Cc together. The Cc of the
+    // email that opened the ticket it keeps whole, on the ticket (and adds
+    // the Cc of later ones to it): a known recipient there is one in copy.
+    const copied = addressesIn(ctx.ticketCc);
+    const sender = mailbox(m.email_from).address.toLowerCase();
+    const inCc = (a) => copied.includes(mailbox(a).address.toLowerCase());
+    to = known.filter((a) => !inCc(a) && mailbox(a).address.toLowerCase() !== sender).join(", ");
+    cc = ctx.opening === m.id ? str(ctx.ticketCc) : known.filter(inCc).join(", ");
+    // A later email with no recipient Odoo knows answered one of the team's:
+    // those ask to be answered at the team's own address, which is no contact.
+    if (!to && ctx.teamAddress && m.id !== ctx.opening) to = ctx.teamAddress;
+  } else {
+    // a reply Care sent is a mail with addresses of its own, not contacts of Odoo's
+    const mail = ctx.sent?.get(m.id);
+    to = str(mail?.to) || known.join(", ");
+    cc = str(mail?.cc);
+  }
   return {
     message: {
       id: String(m.id),
       direction: incoming ? "in" : "out",
       from: str(m.email_from),
-      to: incoming ? "" : str(ctx.sentTo?.get(m.id)) || (m.partner_ids || []).map((id) => ctx.addresses.get(id)).filter(Boolean).join(", "),
-      cc: "",
+      to,
+      cc,
       author,
       createdTime,
       text: stripQuoted(htmlToText(m.body)),
@@ -335,33 +365,37 @@ const MESSAGE_FIELDS = ["date", "create_date", "message_type", "subtype_id", "au
 const SPOKEN = ["email", "comment", "email_outgoing", "auto_comment"];
 
 // Everything said on the ticket, oldest first, already split into the
-// customer-facing messages and the team's notes. A reply Care sent is an
-// email with addresses of its own, not contacts of Odoo's: with `recipients`
-// those are read too, so each reply says who it went to.
-async function readThread(id, { recipients = false } = {}) {
+// customer-facing messages and the team's notes, each message with who it
+// went to and who was copied, as far as Odoo keeps it (toCareMessage).
+async function readThread(id) {
   const ticketId = odooId(id);
   const [rows, made] = await Promise.all([
     odoo("mail.message", "search_read", [[["model", "=", "helpdesk.ticket"], ["res_id", "=", ticketId], ["message_type", "in", SPOKEN]]], { fields: MESSAGE_FIELDS, order: "id asc" }),
-    odoo("helpdesk.ticket", "search_read", [[["id", "=", ticketId], ["active", "in", [true, false]]]], { fields: ["description", "create_date", "partner_name", "partner_email"], limit: 1 }),
+    odoo("helpdesk.ticket", "search_read", [[["id", "=", ticketId], ["active", "in", [true, false]]]], { fields: ["description", "create_date", "partner_name", "partner_email", "email_cc", "team_id"], limit: 1 }),
   ]);
   const fileIds = [...new Set(rows.flatMap((m) => m.attachment_ids || []))];
   const outgoing = rows.filter((m) => m.message_type !== "email");
-  const partnerIds = [...new Set(outgoing.flatMap((m) => m.partner_ids || []))];
-  const [note, team, fileRows, partnerRows, mailRows] = await Promise.all([
+  const partnerIds = [...new Set(rows.flatMap((m) => m.partner_ids || []))];
+  const [note, team, byTeam, fileRows, partnerRows, mailRows] = await Promise.all([
     subtype("mt_note"),
     staff(),
+    teams(),
     fileIds.length ? odoo("ir.attachment", "search_read", [[["id", "in", fileIds], ["res_model", "=", "helpdesk.ticket"], ["res_id", "=", ticketId]]], { fields: ["name", "file_size"] }) : [],
-    partnerIds.length ? odoo("res.partner", "read", [partnerIds, ["email"]]) : [],
-    recipients && outgoing.length ? odoo("mail.mail", "search_read", [[["mail_message_id", "in", outgoing.map((m) => m.id)]]], { fields: ["mail_message_id", "email_to"] }) : [],
+    partnerIds.length ? odoo("res.partner", "read", [partnerIds, ["name", "email"]]) : [],
+    outgoing.length ? odoo("mail.mail", "search_read", [[["mail_message_id", "in", outgoing.map((m) => m.id)]]], { fields: ["mail_message_id", "email_to", "email_cc"] }) : [],
   ]);
+  const t = made[0];
   const ctx = {
     note,
     staff: team,
     files: new Map(fileRows.map((a) => [a.id, { id: String(a.id), name: a.name || "attachment", size: Number(a.file_size) || 0 }])),
-    addresses: new Map(partnerRows.map((p) => [p.id, str(p.email)])),
-    sentTo: new Map(mailRows.map((mail) => [refId(mail.mail_message_id), str(mail.email_to)])),
+    addresses: new Map(partnerRows.map((p) => [p.id, contactAddress(p)]).filter(([, a]) => a)),
+    sent: new Map(mailRows.map((mail) => [refId(mail.mail_message_id), { to: str(mail.email_to), cc: str(mail.email_cc) }])),
+    ticketCc: str(t?.email_cc),
+    teamAddress: byTeam.get(refId(t?.team_id))?.address ? `"${SENDER_NAME}" <${byTeam.get(refId(t.team_id)).address}>` : "",
+    // the email the ticket was opened with: the ticket's Cc is that email's
+    opening: rows.find((m) => m.message_type === "email" && cameWith(t?.create_date, m.create_date))?.id,
   };
-  const t = made[0];
   const messages = [];
   const notes = [];
   let older = 0; // said before this ticket existed: it came with a ticket merged into this one
@@ -440,7 +474,7 @@ export async function getOdooTicketForLearning(id) {
  * the newest. `skip({ direction, summary })` leaves a message out (the survey).
  */
 export async function getOdooThreadsForLearning(id, { maxThreads = 20, clip = 2500, skip } = {}) {
-  const { messages } = await readThread(id, { recipients: true });
+  const { messages } = await readThread(id);
   const kept = messages.filter((m) => !(skip && skip({ direction: m.direction, summary: m.text })));
   const head = Math.min(2, maxThreads);
   const picked = kept.length <= maxThreads ? kept : [...kept.slice(0, head), ...kept.slice(kept.length - (maxThreads - head))];
@@ -814,11 +848,10 @@ export async function odooCorrespondents(odooTicketIds, { timeoutMs = 6000 } = {
     const from = who.address.toLowerCase();
     const to = [];
     for (const id of m.partner_ids || []) {
-      const p = contacts.get(id);
-      const address = mailbox(p?.email).address.toLowerCase();
-      if (!address || address === from || ticket.copied.has(address) || to.some((a) => a.endsWith(`<${address}>`) || a === address)) continue;
-      const name = str(p.name).replace(/"/g, "");
-      to.push(name && name.toLowerCase() !== address ? `"${name}" <${address}>` : address);
+      const shown = contactAddress(contacts.get(id));
+      const address = mailbox(shown).address;
+      if (!address || address === from || ticket.copied.has(address) || to.includes(shown)) continue;
+      to.push(shown);
     }
     ticket.emails.push({ name: who.name || who.address, email: from, time: odooTime(m.date), to });
   }

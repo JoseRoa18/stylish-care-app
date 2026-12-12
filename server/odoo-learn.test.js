@@ -69,6 +69,7 @@ function answer(model, method, args, kwargs) {
   const key = `${model}.${method}`;
   switch (key) {
     case "helpdesk.ticket.search_read": return world.tickets.filter((t) => matches(t, args[0]));
+    case "helpdesk.team.search_read": return [{ id: 1, name: "Customer Care CA", alias_email: "customer-care@stylishkb.odoo.com", alias_domain_id: [1, "stylishkb.odoo.com"] }];
     case "helpdesk.stage.search_read": return STAGES;
     case "mail.message.search_read": return world.messages.filter((m) => matches(m, args[0])).sort((a, b) => a.id - b.id);
     case "mail.mail.search_read": return world.mails.filter((m) => matches(m, args[0]));
@@ -121,7 +122,8 @@ test("each message says who it went to, the survey is left out, and only what wa
     ["801", "in", ""],
     ["802", "out", "ana@example.com"],
     ["803", "out", "Parts Co <orders@parts.example>"],
-    ["807", "in", ""],
+    // her answer to the team's reply went to the team's own address
+    ["807", "in", '"Customer Service Stylish Sinks and Faucets" <customer-care@stylishkb.odoo.com>'],
   ]);
   assert.equal(threads[1].text, "We will send you a new cartridge, free under the warranty.");
   assert.deepEqual(threads[0], { id: "801", direction: "in", from: "Ana Diaz <ana@example.com>", to: "", isForward: false, createdTime: "2026-12-07T19:22:01.000Z", text: "My faucet drips. What can I do?" });
